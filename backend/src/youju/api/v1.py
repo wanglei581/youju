@@ -5289,7 +5289,11 @@ def _lookup_lists_total(session: Session, revision: tuple, listed: list[int]) ->
     12/06 线上数据刚推完时查名单要等 27 秒，大半在这里）：看板统计有缓存（list_board_report
     同一个键）就直接加；没有就数看板的名单行（_list_board_payload 的 rows）里，归并组读出了企业
     名称的——企业数有缓存（_list_entry_counts 同一个版本）就看它的键，没有就用
-    _named_list_groups。"""
+    _named_list_groups。
+
+    没有缓存时只算这个数，不再顺带把整份看板、企业数存进缓存。数据版本管到的改动（重新解析、
+    人工定类型、下架、归并）两边都马上重算，和以前一样；版本管不到的少见改动（如来源公开级别）
+    以前看板会沿用查名单当时顺带算的那份（最多 5 分钟），现在看板自己算，只会更新，不会更旧。"""
     key = (30, None, "", "", now().astimezone(_TZ).date(), revision)
     board = _REPORT_CACHE.get(key)
     if board and _time.monotonic() - board[0] < REPORT_CACHE_TTL:
