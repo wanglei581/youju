@@ -7,7 +7,8 @@
 - 简称候选、相近名称：先在名称索引里一页一页找（一次最多取 NAME_BATCH 个名称）、再按这一页的名称
   取条目，每页大小不影响结果；最多查 NAME_PAGES 页，公开的名称太稀时改用改前的一条查询，结果也一样；
   相近名称照旧只看按名称排在前面的 500 个。
-- 名单看板的企业数先取文件编号再汇总：两步之间别的连接提交了条目，也照样算进去。
+- 名单看板的企业数仍是一条查询（先读有条目的文件编号再连文件）：先取数据版本再汇总，中间别的连接
+  提交了条目也照样算进去；连接顺序提示不出警告。
 - 整次查名单在同一个一致性快照里读：数据推送在几步之间提交，这一次照旧看到提交前的数据。
 """
 
@@ -989,32 +990,70 @@ def test_coverage_reads_one_snapshot_while_data_is_pushed(
     assert after["lists"] == before["lists"] - 1
 
 
-def test_board_counts_see_entries_committed_between_the_two_steps(
+def test_board_counts_see_entries_committed_after_the_version_is_read(
     client, lists_data, session, session_factory, monkeypatch
 ):
-    """名单看板的企业数先取有条目的文件编号、再汇总（看板用读已提交）：两步之间别的连接提交了新读出
-    的条目（绿色工厂那份），这次照样算进去，和一条查询时一样；存下的版本是提交后的。"""
+    """名单看板的企业数先取数据版本、再用一条查询汇总（看板用读已提交）：两步之间别的连接提交了新读出
+    的条目（绿色工厂那份），这次照样算进去，和改前一样；存下的是提交前的版本，下次对不上就重算。"""
     ids = lists_data
     _clear()
     before = _scope(client)
-    original = v1._documents_with_entries
+    old = (publication_revision(session, "lists"), list_count_revision(session))
+    original = v1.list_count_revision
     done = []
 
-    def pushed_midway(session):
-        listed = original(session)
+    def pushed_after(session):
+        revision = original(session)
         if not done:
             with session_factory() as other:
                 other.add(_entry(ids["green"], "绿色公司", "1"))
                 other.commit()
             done.append(True)
-        return listed
+        return revision
 
     with monkeypatch.context() as patch:
-        patch.setattr(v1, "_documents_with_entries", pushed_midway)
+        patch.setattr(v1, "list_count_revision", pushed_after)
         _clear()
         assert _scope(client) == before + 1
     assert done
-    assert v1._LIST_COUNTS["all"][0] == (
-        publication_revision(session, "lists"),
-        list_count_revision(session),
-    )
+    new = (publication_revision(session, "lists"), list_count_revision(session))
+    assert new != old
+    assert v1._LIST_COUNTS["all"][0] == old
+    v1._REPORT_CACHE.clear()
+    assert _scope(client) == before + 1
+    assert v1._LIST_COUNTS["all"][0] == new
+
+
+def test_board_counts_start_from_documents_with_entries(
+    restricted_api_factory, lists_data, session
+):
+    """名单看板企业数那条查询的连接顺序提示：线上接口的数据库账号用它，MySQL 不给警告（提示里的表名
+    写错只给警告），执行计划里有条目的文件编号（派生表）排在文件表前面；算出来的数不变。"""
+    from sqlalchemy import event
+
+    seen = []
+
+    def note(conn, cursor, statement, parameters, context, executemany):
+        if "JOIN_ORDER" in statement:
+            raw = cursor.connection.cursor()
+            raw.execute("SHOW WARNINGS")
+            warnings = raw.fetchall()
+            raw.execute("EXPLAIN " + statement, parameters)
+            seen.append((warnings, raw.fetchall()))
+
+    lists_revision = publication_revision(session, "lists")
+    _clear()
+    expected = v1._list_entry_counts(session, lists_revision)
+    assert expected
+    with restricted_api_factory() as limited, limited() as api:
+        event.listen(api.get_bind(), "after_cursor_execute", note)
+        try:
+            _clear()
+            assert v1._list_entry_counts(api, lists_revision) == expected
+        finally:
+            event.remove(api.get_bind(), "after_cursor_execute", note)
+    [(warnings, plan)] = seen
+    assert not warnings
+    first_block = [row[2] for row in plan if row[0] == 1]
+    derived = next(i for i, table in enumerate(first_block) if table.startswith("<derived"))
+    assert derived < first_block.index("documents")

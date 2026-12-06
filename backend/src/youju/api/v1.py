@@ -1914,10 +1914,17 @@ def _entry_document_filters() -> tuple:
 def _documents_with_entries(session: Session) -> list[int]:
     """有名单条目的文件编号（条目表按文件编号的索引跳着读，不逐条读，几毫秒）。
 
-    名单的统计先取这几百个编号、再只在这些文件上判断公开口径：标题排除词有 200 多个，
-    数据库有时会先把全部文件（线上约 2.6 万份）逐个比一遍再连条目，12/06 本机按线上规模实测一次要
-    1.3 秒；只在有条目的文件上比，结果一样，几十毫秒。"""
+    查名单的收录范围先取这几百个编号、再只在这些文件上判断公开口径（整次查名单在同一个快照里读，
+    见 _snapshot_session）：标题排除词有 200 多个，数据库有时会先把全部文件（线上约 2.6 万份）
+    逐个比一遍再连条目，12/06 本机按线上规模实测一次要 1.3 秒；只在有条目的文件上比，结果一样，
+    几十毫秒。"""
     return list(session.scalars(select(ListEntry.document_id).distinct()))
+
+
+# 名单看板的企业数（_list_entry_counts）让 MySQL 先从"有条目的文件编号"这张派生表出发再连文件：
+# 不加时它常常先把全部文件（线上约 2.6 万份）逐个比 200 多个标题排除词，12/06 本机按线上规模实测
+# 一次约 3.9 秒；先从派生表出发不到 1 秒。这个提示只影响快慢，不影响结果
+_LISTED_FIRST_HINT = "/*+ JOIN_ORDER(listed, documents) */"
 
 
 def _list_entry_counts(session: Session, lists_revision: tuple) -> dict[int, int]:
@@ -1938,40 +1945,27 @@ def _list_entry_counts(session: Session, lists_revision: tuple) -> dict[int, int
         stamp = _time.monotonic()
         if cached and cached[0] == revision and stamp - cached[1] < LIST_COUNTS_TTL:
             return cached[2]
+        # 只在有条目的文件里算（条目连文件本来就只连得上这些，结果不变）：有条目的文件编号做成
+        # 派生表，同一条查询里先取它（几百个），再连文件判断口径、连条目汇总。一条查询读的是同一个
+        # 时刻的数据，和改前一样；提示让 MySQL 先从派生表出发（见 _LISTED_FIRST_HINT）
+        listed = select(ListEntry.document_id).distinct().subquery("listed")
         # 归并表起别名：公开来源条件的子查询里也用到 document_merges，两层不混
         merge = aliased(DocumentMerge)
         master = func.coalesce(merge.canonical_id, ListEntry.document_id)
-        # 只在有条目的文件里算（条目连文件本来就只连得上这些，结果不变，见
-        # _documents_with_entries）。先取编号再汇总是两条查询，看板用读已提交：两条之间别的连接
-        # 提交了新条目，编号里没有刚读出条目的文件，这次会漏算（一条查询时看得到）。汇总完再取一次
-        # 版本，变了就按新版本重算，最多 3 次；还在变说明正在推数据，存下的是旧版本，下次再算
-        for attempt in range(3):
-            listed = _documents_with_entries(session)
-            rows = (
-                session.execute(
-                    select(master, func.count(func.distinct(ListEntry.normalized_name)))
-                    .select_from(ListEntry)
-                    .join(Document, Document.id == ListEntry.document_id)
-                    .join(Source, Source.id == Document.source_id)
-                    .outerjoin(
-                        merge,
-                        and_(merge.duplicate_id == ListEntry.document_id, merge.active.is_(True)),
-                    )
-                    .where(
-                        Document.id.in_(listed),
-                        *_entry_document_filters(),
-                        func.char_length(ListEntry.normalized_name) > 0,
-                    )
-                    .group_by(master)
-                ).all()
-                if listed
-                else []
+        rows = session.execute(
+            select(master, func.count(func.distinct(ListEntry.normalized_name)))
+            .prefix_with(_LISTED_FIRST_HINT, dialect="mysql")
+            .select_from(listed)
+            .join(Document, Document.id == listed.c.document_id)
+            .join(Source, Source.id == Document.source_id)
+            .join(ListEntry, ListEntry.document_id == Document.id)
+            .outerjoin(
+                merge,
+                and_(merge.duplicate_id == ListEntry.document_id, merge.active.is_(True)),
             )
-            after = (lists_revision, list_count_revision(session))
-            if after == revision:
-                break
-            if attempt < 2:
-                revision = after
+            .where(*_entry_document_filters(), func.char_length(ListEntry.normalized_name) > 0)
+            .group_by(master)
+        ).all()
         counts = {int(group): int(names) for group, names in rows}
         _LIST_COUNTS["all"] = (revision, stamp, counts)
         return counts
