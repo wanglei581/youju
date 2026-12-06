@@ -1938,31 +1938,40 @@ def _list_entry_counts(session: Session, lists_revision: tuple) -> dict[int, int
         stamp = _time.monotonic()
         if cached and cached[0] == revision and stamp - cached[1] < LIST_COUNTS_TTL:
             return cached[2]
-        # 只在有条目的文件里算（条目连文件本来就只连得上这些，结果不变，见 _documents_with_entries）
-        listed = _documents_with_entries(session)
         # 归并表起别名：公开来源条件的子查询里也用到 document_merges，两层不混
         merge = aliased(DocumentMerge)
         master = func.coalesce(merge.canonical_id, ListEntry.document_id)
-        rows = (
-            session.execute(
-                select(master, func.count(func.distinct(ListEntry.normalized_name)))
-                .select_from(ListEntry)
-                .join(Document, Document.id == ListEntry.document_id)
-                .join(Source, Source.id == Document.source_id)
-                .outerjoin(
-                    merge,
-                    and_(merge.duplicate_id == ListEntry.document_id, merge.active.is_(True)),
-                )
-                .where(
-                    Document.id.in_(listed),
-                    *_entry_document_filters(),
-                    func.char_length(ListEntry.normalized_name) > 0,
-                )
-                .group_by(master)
-            ).all()
-            if listed
-            else []
-        )
+        # 只在有条目的文件里算（条目连文件本来就只连得上这些，结果不变，见
+        # _documents_with_entries）。先取编号再汇总是两条查询，看板用读已提交：两条之间别的连接
+        # 提交了新条目，编号里没有刚读出条目的文件，这次会漏算（一条查询时看得到）。汇总完再取一次
+        # 版本，变了就按新版本重算，最多 3 次；还在变说明正在推数据，存下的是旧版本，下次再算
+        for attempt in range(3):
+            listed = _documents_with_entries(session)
+            rows = (
+                session.execute(
+                    select(master, func.count(func.distinct(ListEntry.normalized_name)))
+                    .select_from(ListEntry)
+                    .join(Document, Document.id == ListEntry.document_id)
+                    .join(Source, Source.id == Document.source_id)
+                    .outerjoin(
+                        merge,
+                        and_(merge.duplicate_id == ListEntry.document_id, merge.active.is_(True)),
+                    )
+                    .where(
+                        Document.id.in_(listed),
+                        *_entry_document_filters(),
+                        func.char_length(ListEntry.normalized_name) > 0,
+                    )
+                    .group_by(master)
+                ).all()
+                if listed
+                else []
+            )
+            after = (lists_revision, list_count_revision(session))
+            if after == revision:
+                break
+            if attempt < 2:
+                revision = after
         counts = {int(group): int(names) for group, names in rows}
         _LIST_COUNTS["all"] = (revision, stamp, counts)
         return counts
@@ -5167,32 +5176,36 @@ def lookup_lists(
     key = candidate_key(query)
     if not person and len(query) >= 4 and not query.isascii() and len(key) >= 2:
         # 先只在名称索引里按名称顺序一页一页找出包含前 4 个字的名称（names_containing），再按这一页
-        # 的名称精确取条目，凑够 500 个就停：以前两头带通配符的 LIKE 连着文件表把整张条目表扫一遍，
-        # 每次查名单都要 1 秒以上。
+        # 的名称精确取条目，凑够 500 个就停；两页还不够（公开的名称太稀）就照改前一条查询做完：以前
+        # 两头带通配符的 LIKE 连着文件表把整张条目表扫一遍，每次查名单都要 1 秒以上。
         # 取按名称排在前面的 500 个。原来的写法没写 ORDER BY，MySQL 文档也不保证分组后的顺序；实际上
         # MySQL 8.0 对带 COUNT(DISTINCT) 的分组从不用临时表，总是先按名称排好再分组，输出就是名称
         # 顺序（12/06 本机实测：不让走名称索引、再加 SQL_SMALL_RESULT 要它用临时表也一样；不带
         # DISTINCT 的才改用临时表、输出不按名称）。这里把这个顺序明确写出来。
+        every = (
+            select(
+                ListEntry.normalized_name,
+                func.min(ListEntry.name),
+                func.count(func.distinct(ListEntry.document_id)),
+            )
+            .join(Document, Document.id == ListEntry.document_id)
+            .join(Source, Source.id == Document.source_id)
+            .where(
+                Source.rights_level == 1,
+                available_condition(),
+                ListEntry.normalized_name.like(f"%{_escape_like(key[:4])}%", escape="\\"),
+                ListEntry.normalized_name != query,
+            )
+            .group_by(ListEntry.normalized_name)
+            .order_by(ListEntry.normalized_name)
+        )
         names = []
         for page in names_containing(session, key[:4]):
+            if page is None:
+                names = session.execute(every.limit(500)).all()
+                break
             names += session.execute(
-                select(
-                    ListEntry.normalized_name,
-                    func.min(ListEntry.name),
-                    func.count(func.distinct(ListEntry.document_id)),
-                )
-                .join(Document, Document.id == ListEntry.document_id)
-                .join(Source, Source.id == Document.source_id)
-                .where(
-                    Source.rights_level == 1,
-                    available_condition(),
-                    ListEntry.normalized_name.in_(page),
-                    ListEntry.normalized_name.like(f"%{_escape_like(key[:4])}%", escape="\\"),
-                    ListEntry.normalized_name != query,
-                )
-                .group_by(ListEntry.normalized_name)
-                .order_by(ListEntry.normalized_name)
-                .limit(500 - len(names))
+                every.where(ListEntry.normalized_name.in_(page)).limit(500 - len(names))
             ).all()
             if len(names) >= 500:
                 break

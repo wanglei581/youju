@@ -237,6 +237,10 @@ def lookup_list_matches(
 CANDIDATE_ROWS = 200
 # 包含某个词的名称一页最多取这么多个，再按这一页的名称精确取条目（IN 列表不至于太长）
 NAME_BATCH = 1000
+# 一页一页取名称最多查这么多次。命中的名称绝大多数有公开条目（12/06 本机线上规模：96.5%），
+# 一页就凑够；公开的太稀、两页还不够时，改用改前的一条查询在数据库里做完——再往下取，每页都要把
+# 剩下的命中名称再扫一遍，页数一多反而比改前慢
+NAME_PAGES = 2
 
 
 def _escape(part: str) -> str:
@@ -244,9 +248,10 @@ def _escape(part: str) -> str:
     return part.replace("!", "!!").replace("%", "!%").replace("_", "!_")
 
 
-def names_containing(session: Session, part: str) -> Iterator[list[str]]:
+def names_containing(session: Session, part: str) -> Iterator[list[str] | None]:
     """名单条目里名称（规范化后）包含 part 的名称，去重、按名称排好，一页一页取（每页最多
     NAME_BATCH 个，从上一页最后一个名称往后接着取）。调用方凑够要的行数就不再往下取。
+    查了 NAME_PAGES 次还没取完时，最后给一个 None：调用方改用一条查询在数据库里做完。
 
     两头带通配符的 LIKE 用不上索引，只能逐行看。这里只读名称索引（ix_list_entries_normalized_name，
     里面只有名称和条目编号），不连文件表、不读整行：12/06 本机按线上规模（61 万条）实测扫一遍约
@@ -255,7 +260,7 @@ def names_containing(session: Session, part: str) -> Iterator[list[str]]:
     调用方再按这些名称精确取条目（走同一个索引），照原来的口径过滤、排序。"""
     name = ListEntry.normalized_name
     after = None
-    while True:
+    for _ in range(NAME_PAGES):
         stmt = (
             select(name)
             .where(name.like(f"%{_escape(part)}%", escape="!"))
@@ -271,6 +276,7 @@ def names_containing(session: Session, part: str) -> Iterator[list[str]]:
         if len(page) < NAME_BATCH:
             return
         after = page[-1]
+    yield None
 
 
 # 按名称长度、名称排序时只让 MySQL 留排在前面的 NAME_BATCH 条，不把命中的几十万条都排一遍、写到
@@ -280,9 +286,9 @@ def names_containing(session: Session, part: str) -> Iterator[list[str]]:
 _TOP_SORT_HINT = "/*+ SET_VAR(sort_buffer_size = 4194304) */"
 
 
-def candidate_names(session: Session, query: str) -> Iterator[list[str]]:
+def candidate_names(session: Session, query: str) -> Iterator[list[str] | None]:
     """名称包含 query 的名称，去重，按简称候选的顺序（以 query 开头的在前，再按名称长度、名称）
-    一页一页取，调用方凑够就停。
+    一页一页取，调用方凑够就停。查了 NAME_PAGES 次还没取完时，最后给一个 None。
 
     先取以 query 开头的（前缀 LIKE 走名称索引的范围），再取包含但不以它开头的；每段按名称长度、
     名称排好取前 NAME_BATCH 条，从上一页最后一条往后接着取。不在数据库里分组去重（分组和排序
@@ -293,9 +299,14 @@ def candidate_names(session: Session, query: str) -> Iterator[list[str]]:
     length = func.char_length(name)
     starts = name.like(f"{_escape(query)}%", escape="!")
     contains = name.like(f"%{_escape(query)}%", escape="!")
+    queries = 0
     for part in (starts, and_(contains, not_(starts))):
         after = None
         while True:
+            if queries == NAME_PAGES:
+                yield None
+                return
+            queries += 1
             stmt = (
                 select(name, length)
                 .prefix_with(_TOP_SORT_HINT, dialect="mysql")
@@ -322,34 +333,37 @@ def lookup_name_candidates(session: Session, value: str, *, limit: int = 20) -> 
     先用 candidate_names 只在名称索引里按候选的顺序一页一页找出包含这个词的名称，再按这一页的
     名称精确取条目，公开口径、去重、排序、取前 CANDIDATE_ROWS 行仍在数据库里做，不把命中的行
     全取回来；接口另有限流。凑够 CANDIDATE_ROWS 行就停，和一次查全部再取前 CANDIDATE_ROWS 行
-    结果一样。条目入库时已校验是企业或机构，这里再校验一次，防遗留的个人条目。LIKE 模式参数化，
-    通配符和转义符先转义。
+    结果一样；两页还不够（公开的名称太稀）就照改前一次查全部。条目入库时已校验是企业或机构，
+    这里再校验一次，防遗留的个人条目。LIKE 模式参数化，通配符和转义符先转义。
     """
     query = normalize_name(value)
     if len(query) < 2:
         return []
     escaped = _escape(query)
+    # 改前的那条查询：分页时加上"名称在这一页里"，两页还不够时原样用
+    every = (
+        _public_entries(
+            select(
+                ListEntry.normalized_name,
+                func.min(ListEntry.name),
+                func.min(ListEntry.credit_code),
+            )
+        )
+        .where(ListEntry.normalized_name.like(f"%{escaped}%", escape="!"))
+        .group_by(ListEntry.normalized_name)
+        .order_by(
+            ListEntry.normalized_name.like(f"{escaped}%", escape="!").desc(),
+            func.char_length(ListEntry.normalized_name),
+            ListEntry.normalized_name,
+        )
+    )
     rows = []
     for page in candidate_names(session, query):
+        if page is None:
+            rows = session.execute(every.limit(CANDIDATE_ROWS)).all()
+            break
         rows += session.execute(
-            _public_entries(
-                select(
-                    ListEntry.normalized_name,
-                    func.min(ListEntry.name),
-                    func.min(ListEntry.credit_code),
-                )
-            )
-            .where(
-                ListEntry.normalized_name.in_(page),
-                ListEntry.normalized_name.like(f"%{escaped}%", escape="!"),
-            )
-            .group_by(ListEntry.normalized_name)
-            .order_by(
-                ListEntry.normalized_name.like(f"{escaped}%", escape="!").desc(),
-                func.char_length(ListEntry.normalized_name),
-                ListEntry.normalized_name,
-            )
-            .limit(CANDIDATE_ROWS - len(rows))
+            every.where(ListEntry.normalized_name.in_(page)).limit(CANDIDATE_ROWS - len(rows))
         ).all()
         if len(rows) >= CANDIDATE_ROWS:
             break

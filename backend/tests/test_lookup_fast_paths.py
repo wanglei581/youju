@@ -5,7 +5,9 @@
 - 最早日期、没读出和没读全的份数：先取有条目、有解析记录的文件编号再判断，和改前的写法一样。
 - 名单看板的发文机关：只取发文机关，和改前读整份详情时挑同一份（正文一样长时也是）。
 - 简称候选、相近名称：先在名称索引里一页一页找（一次最多取 NAME_BATCH 个名称）、再按这一页的名称
-  取条目，每页大小不影响结果；相近名称照旧只看按名称排在前面的 500 个。
+  取条目，每页大小不影响结果；最多查 NAME_PAGES 页，公开的名称太稀时改用改前的一条查询，结果也一样；
+  相近名称照旧只看按名称排在前面的 500 个。
+- 名单看板的企业数先取文件编号再汇总：两步之间别的连接提交了条目，也照样算进去。
 - 整次查名单在同一个一致性快照里读：数据推送在几步之间提交，这一次照旧看到提交前的数据。
 """
 
@@ -33,7 +35,7 @@ from youju.models import (
     ListParse,
     Source,
 )
-from youju.report_revision import publication_revision
+from youju.report_revision import list_count_revision, publication_revision
 from youju.takedown import available_condition
 
 NOW = datetime(2026, 9, 27, 10, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
@@ -693,8 +695,10 @@ QUERIES = (
 )
 
 
-def _set_batch(monkeypatch, size: int) -> None:
+def _set_batch(monkeypatch, size: int, pages: int = 10_000) -> None:
+    """一页取多少个名称、最多查几页（默认不限页数：只走一页一页取的路）。"""
     monkeypatch.setattr(lookup_module, "NAME_BATCH", size)
+    monkeypatch.setattr(lookup_module, "NAME_PAGES", pages)
 
 
 def _answers(client) -> list:
@@ -755,18 +759,19 @@ def test_name_lookups_same_as_before_for_any_batch_size(client, names_data, sess
         ],
     )
     _assert_same_as_before(client, session)
-    for size in (1, 2, 3):
+    # 一页一页取到底；页数用完就改用改前的一条查询：怎么取都一样
+    for size, pages in ((1, 10_000), (2, 10_000), (3, 10_000), (1, 2), (2, 1), (3, 2)):
         with monkeypatch.context() as patch:
-            _set_batch(patch, size)
-            assert _answers(client) == expected
+            _set_batch(patch, size, pages)
+            assert _answers(client) == expected, (size, pages)
             _assert_same_as_before(client, session)
     # 数据库里只取前 CANDIDATE_ROWS 行再校验：分批取时凑够就停，和一次取完再截一样
     for rows in (3, 5):
         with monkeypatch.context() as patch:
             patch.setattr(lookup_module, "CANDIDATE_ROWS", rows)
             cut = _old_candidates(session, "星河")
-            for size in (1000, 1, 2, 3):
-                _set_batch(patch, size)
+            for size, pages in ((1000, 2), (1, 10_000), (2, 10_000), (3, 10_000), (1, 2), (2, 1)):
+                _set_batch(patch, size, pages)
                 assert lookup_module.lookup_name_candidates(session, "星河") == cut
     with monkeypatch.context() as patch:
         patch.setattr(lookup_module, "CANDIDATE_ROWS", 3)
@@ -787,11 +792,11 @@ def test_similar_names_look_at_the_first_500_names_only(client, names_data, sess
     session.commit()
     cut = [{"name": "星河科技(北京)有限公司", "lists": 1}]
     assert _old_similar(session, query, set()) == cut
-    for size in (1000, 500, 499, 7):
+    for size, pages in ((1000, 2), (500, 10_000), (499, 10_000), (7, 10_000), (7, 2), (499, 1)):
         with monkeypatch.context() as patch:
-            _set_batch(patch, size)
+            _set_batch(patch, size, pages)
             body = client.get("/api/v1/lists/lookup", params={"q": query}).json()
-            assert body["similar"] == cut
+            assert body["similar"] == cut, (size, pages)
     session.execute(
         ListEntry.__table__.delete().where(ListEntry.normalized_name.like("星河科技0%"))
     )
@@ -810,27 +815,28 @@ class _Rows(list):
 
 
 class _Watched:
-    """记下每条查询取回了几行、MySQL 有没有警告（优化器提示写错或不让用，都只给警告）。"""
+    """记下每条查询的 SQL、取回了几行、MySQL 有没有警告（优化器提示写错或不让用，都只给警告）。"""
 
     def __init__(self, session):
-        self.session, self.rows, self.warnings = session, [], []
+        self.session, self.sql, self.rows, self.warnings = session, [], [], []
 
-    def _note(self, out):
+    def _note(self, stmt, out):
+        self.sql.append(str(stmt.compile(dialect=self.session.get_bind().dialect)))
         self.rows.append(len(out))
         self.warnings += self.session.execute(text("SHOW WARNINGS")).all()
         return _Rows(out)
 
     def scalars(self, stmt):
-        return self._note(list(self.session.scalars(stmt)))
+        return self._note(stmt, list(self.session.scalars(stmt)))
 
     def execute(self, stmt):
-        return self._note(self.session.execute(stmt).all())
+        return self._note(stmt, self.session.execute(stmt).all())
 
 
 def test_names_come_in_pages(names_data, session, monkeypatch):
     """包含某个词的名称一页一页取：一条查询最多取 NAME_BATCH 行，接着上一页往下取，合起来是全部
-    名称、顺序对；调用方不要了就不再查。"""
-    monkeypatch.setattr(lookup_module, "NAME_BATCH", 2)
+    名称、顺序对；调用方不要了就不再查；查满 NAME_PAGES 页还没取完，最后给一个 None。"""
+    _set_batch(monkeypatch, 2)
     every = sorted({n for n in session.scalars(select(ListEntry.normalized_name)) if "星河" in n})
     assert len(every) > 20
 
@@ -848,6 +854,38 @@ def test_names_come_in_pages(names_data, session, monkeypatch):
     watched = _Watched(session)
     next(lookup_module.candidate_names(watched, "星河"))
     assert watched.rows == [2]
+
+    monkeypatch.setattr(lookup_module, "NAME_PAGES", 2)
+    pages = list(lookup_module.names_containing(session, "星河"))
+    assert pages[:2] == [every[:2], every[2:4]] and pages[2:] == [None]
+    pages = list(lookup_module.candidate_names(session, "星河"))
+    assert pages[:2] == [expected[:2], expected[2:4]] and pages[2:] == [None]
+    # 只有一页的不给 None
+    assert list(lookup_module.names_containing(session, "星河%科")) == [["星河%科技有限公司"]]
+
+
+def test_sparse_public_names_fall_back_to_one_query(client, names_data, session, monkeypatch):
+    """命中的名称大多不公开（这里是二级来源的 30 个短名称，排在最前面）：最多查 NAME_PAGES 页，
+    还不够就改用改前的一条查询，不一页一页扫到底；结果和改前一样。"""
+    expected = _answers(client)
+    session.add_all(
+        _entry(names_data["hidden"], name, str(100 + i))
+        for i, name in enumerate(
+            [f"星河{chr(0x4E00 + i)}" for i in range(30)] + [f"星河科技0{i:02d}" for i in range(30)]
+        )
+    )
+    session.commit()
+    _set_batch(monkeypatch, 10, 2)
+    assert _answers(client) == expected
+    _assert_same_as_before(client, session)
+
+    watched = _Watched(session)
+    assert lookup_module.lookup_name_candidates(watched, "星河") == _old_candidates(session, "星河")
+    assert sum("SET_VAR" in sql for sql in watched.sql) == 2  # 只查了两页名称
+    monkeypatch.setattr(lookup_module, "NAME_PAGES", 10_000)
+    watched = _Watched(session)
+    assert lookup_module.lookup_name_candidates(watched, "星河") == _old_candidates(session, "星河")
+    assert sum("SET_VAR" in sql for sql in watched.sql) > 2  # 不限页数要多查好几页
 
 
 def test_api_account_can_use_the_sort_hint(restricted_api_factory, names_data, session):
@@ -949,3 +987,34 @@ def test_coverage_reads_one_snapshot_while_data_is_pushed(
     _clear()
     after = _coverage(client)
     assert after["lists"] == before["lists"] - 1
+
+
+def test_board_counts_see_entries_committed_between_the_two_steps(
+    client, lists_data, session, session_factory, monkeypatch
+):
+    """名单看板的企业数先取有条目的文件编号、再汇总（看板用读已提交）：两步之间别的连接提交了新读出
+    的条目（绿色工厂那份），这次照样算进去，和一条查询时一样；存下的版本是提交后的。"""
+    ids = lists_data
+    _clear()
+    before = _scope(client)
+    original = v1._documents_with_entries
+    done = []
+
+    def pushed_midway(session):
+        listed = original(session)
+        if not done:
+            with session_factory() as other:
+                other.add(_entry(ids["green"], "绿色公司", "1"))
+                other.commit()
+            done.append(True)
+        return listed
+
+    with monkeypatch.context() as patch:
+        patch.setattr(v1, "_documents_with_entries", pushed_midway)
+        _clear()
+        assert _scope(client) == before + 1
+    assert done
+    assert v1._LIST_COUNTS["all"][0] == (
+        publication_revision(session, "lists"),
+        list_count_revision(session),
+    )
