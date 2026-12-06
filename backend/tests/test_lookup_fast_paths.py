@@ -1066,7 +1066,9 @@ class _NoDatabase:
 def test_rejected_lookups_do_not_touch_the_database(client, monkeypatch):
     """参数不对（422）和被限流（429）的查名单不借数据库连接：快照在限流之后才设，限流照旧替数据库
     挡住刷接口的请求。"""
-    monkeypatch.setitem(app.dependency_overrides, get_session, _NoDatabase)
+    # 直接改、不用 monkeypatch：client 拆夹具时 clear() 一并清掉；monkeypatch 会在那之后把 client 的
+    # 覆盖写回全局 app，留给后面的测试文件
+    app.dependency_overrides[get_session] = _NoDatabase
     assert client.get("/api/v1/lists/lookup", params={"q": "星"}).status_code == 422
     monkeypatch.setattr(v1, "_limit_lookup", _LIMIT_LOOKUP)
     monkeypatch.setattr(v1, "_LOOKUP_INSTANCE", deque([v1._time.monotonic()] * 300))
