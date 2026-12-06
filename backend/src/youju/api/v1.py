@@ -14,6 +14,7 @@ import re
 import time as _time
 from collections import OrderedDict, deque
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from threading import Lock
@@ -723,6 +724,18 @@ _RULE_COLUMNS = (
 _RULES_RECHECK = 60.0  # 确认算完后隔多少秒再查一次
 _rules_complete = False
 _rules_checked_at = 0.0
+# 查名单整次读一个快照（_repeatable_read），规则列算完没有也按这次请求开头查到的认：重算刚结束时，
+# 别的请求会把 _rules_complete 改成真，这次快照里那些文件的规则列却还是空的，不按标题兜底就会少算。
+# 只有查名单设它；别处没设，照旧看进程里的 _rules_complete
+_REQUEST_RULES_COMPLETE: ContextVar[bool | None] = ContextVar(
+    "request_rules_complete", default=None
+)
+
+
+def _rules_done() -> bool:
+    """规则列算完没有：查名单按它请求开头查到的（_REQUEST_RULES_COMPLETE），别处看进程里的。"""
+    here = _REQUEST_RULES_COMPLETE.get()
+    return _rules_complete if here is None else here
 
 
 def note_rules_complete(session: Session) -> bool:
@@ -738,8 +751,10 @@ def note_rules_complete(session: Session) -> bool:
     pending = session.scalar(
         select(Document.id).where(or_(*(c.is_(None) for c in _RULE_COLUMNS))).limit(1)
     )
-    _rules_complete, _rules_checked_at = pending is None, stamp
-    return _rules_complete
+    # 返回这次查到的，不再读进程里的：别的请求可能刚改过它（查名单按返回值认，见 _rules_done）
+    complete = pending is None
+    _rules_complete, _rules_checked_at = complete, stamp
+    return complete
 
 
 def _kind_is(kinds: list[str]):
@@ -747,7 +762,7 @@ def _kind_is(kinds: list[str]):
     存在 rule_kind，只比较这一列；还没算的（刚升级、还没跑 youju reclassify）当场按规则判断，
     结果一样。库里没有"还没算的"时不带当场判断那一段（见 note_rules_complete）。"""
     by_rule = Document.rule_kind.in_(kinds)
-    if not _rules_complete:
+    if not _rules_done():
         by_rule = or_(
             by_rule, and_(Document.rule_kind.is_(None), kind_filter(Document.title, kinds))
         )
@@ -761,7 +776,7 @@ def _category_is(categories: list[str]):
     """项目类别筛选：只在申报通知和名单里找；类别入库时已算好存在 rule_category，
     还没算的（刚升级、还没跑 youju reclassify）当场按规则判断，结果一样。"""
     by_rule = Document.rule_category.in_(categories)
-    if not _rules_complete:
+    if not _rules_done():
         by_rule = or_(
             by_rule,
             and_(Document.rule_category.is_(None), category_filter(Document.title, categories)),
@@ -774,7 +789,7 @@ def _supports_are(supports: list[str]):
     return and_(
         _kind_is(list(SUPPORT_KINDS)),
         SUPPORT_RULES.filter(
-            Document.rule_supports, Document.title, supports, complete=_rules_complete
+            Document.rule_supports, Document.title, supports, complete=_rules_done()
         ),
     )
 
@@ -782,7 +797,7 @@ def _supports_are(supports: list[str]):
 def _industries_are(industries: list[str]):
     """产业方向筛选（按标题）：所有类型；选了几项，有其中任一项就列出。"""
     return INDUSTRY_RULES.filter(
-        Document.rule_industries, Document.title, industries, complete=_rules_complete
+        Document.rule_industries, Document.title, industries, complete=_rules_done()
     )
 
 
@@ -5132,9 +5147,16 @@ def lookup_lists(
     """
     _limit_lookup(request)
     # 限流之后才碰数据库：被拒的请求（429，参数不对的 422 进不了函数体）不借连接。先设快照，再像
-    # 别的接口一样看规则列（SessionDep 做的事），这条查询也在快照里
+    # 别的接口一样看规则列（SessionDep 做的事），这条查询也在快照里；整次请求按这时查到的认
     _repeatable_read(session)
-    note_rules_complete(session)
+    rules = _REQUEST_RULES_COMPLETE.set(note_rules_complete(session))
+    try:
+        return _lookup_lists(session, q)
+    finally:
+        _REQUEST_RULES_COMPLETE.reset(rules)
+
+
+def _lookup_lists(session: Session, q: str) -> dict:
     query = normalize_name(q)
     # 像个人姓名的输入（2–4 个汉字、不含机构用词，企业简称如"海尔"也在内）不做精确比对，
     # 只列名称包含它的企业和机构全称供选；一个候选也没有就照旧拒绝。

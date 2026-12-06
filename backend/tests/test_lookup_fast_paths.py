@@ -1102,6 +1102,51 @@ def test_coverage_reads_one_snapshot_while_data_is_pushed(
     assert after["lists"] == before["lists"] - 1
 
 
+def test_lookup_keeps_its_rules_state_while_rules_finish(
+    client, lists_data, session, session_factory, monkeypatch
+):
+    """规则列还没算完（刚升级、还没重算）时查名单开始；中途重算完，别的请求把进程里的 _rules_complete
+    改成真：这一次照旧按标题兜底（快照里那些文件的规则列还是空的），收录份数不少算；下一次按算好的
+    规则列，份数一样。"""
+    columns = ("rule_kind", "rule_category", "rule_supports", "rule_industries")
+    computed = [
+        {"id": row[0], **dict(zip(columns, row[1:], strict=True))}
+        for row in session.execute(
+            select(Document.id, *(getattr(Document, column) for column in columns))
+        )
+    ]
+    session.execute(update(Document).values(dict.fromkeys(columns)))
+    session.commit()
+    _clear()
+    before = _coverage(client)
+    assert before["lists"] > 0
+    original = v1._documents_with_entries
+    done = []
+
+    def finished_midway(session):
+        listed = original(session)
+        if not done:
+            with session_factory() as other:
+                for row in computed:
+                    other.execute(
+                        update(Document)
+                        .where(Document.id == row["id"])
+                        .values({column: row[column] for column in columns})
+                    )
+                other.commit()
+                assert v1.note_rules_complete(other)
+            done.append(True)
+        return listed
+
+    with monkeypatch.context() as patch:
+        patch.setattr(v1, "_documents_with_entries", finished_midway)
+        _clear()
+        assert _coverage(client) == before
+    assert done and v1._rules_complete
+    _clear()
+    assert _coverage(client) == before
+
+
 def test_board_counts_see_entries_committed_after_the_version_is_read(
     client, lists_data, session, session_factory, monkeypatch
 ):
