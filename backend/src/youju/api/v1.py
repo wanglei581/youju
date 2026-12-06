@@ -64,10 +64,12 @@ from youju.issuer import normalize_issuer
 from youju.lists import body as list_body
 from youju.lists import evidence as list_evidence
 from youju.lists.lookup import (
+    NAME_BATCH,
     ListLookupResult,
     list_title_allowed,
     lookup_list_matches,
     lookup_name_candidates,
+    names_containing,
     public_condition,
 )
 from youju.lists.rules import candidate_key, is_person_query, normalize_name
@@ -1886,6 +1888,26 @@ _LIST_COUNTS: dict[str, tuple[tuple, float, dict[int, int]]] = {}
 _LIST_COUNTS_LOCK = Lock()
 
 
+def _entry_document_filters() -> tuple:
+    """名单条目所在文件要满足的口径：名单看板的企业数（_list_entry_counts）和查名单的收录份数
+    （_named_list_groups）用同一套，见 _list_entry_counts 的说明。查询里要已连上 Document、
+    Source。"""
+    return (
+        public_condition(),
+        or_(Document.kind_override.is_(None), Document.kind_override == "名单"),
+        list_title_allowed(),
+    )
+
+
+def _documents_with_entries(session: Session) -> list[int]:
+    """有名单条目的文件编号（条目表按文件编号的索引跳着读，不逐条读，几毫秒）。
+
+    名单的统计先取这几百个编号、再只在这些文件上判断公开口径：标题排除词有 200 多个，
+    数据库有时会先把全部文件（线上约 2.6 万份）逐个比一遍再连条目，12/06 本机按线上规模实测一次要
+    1.3 秒；只在有条目的文件上比，结果一样，几十毫秒。"""
+    return list(session.scalars(select(ListEntry.document_id).distinct()))
+
+
 def _list_entry_counts(session: Session, lists_revision: tuple) -> dict[int, int]:
     """{归并组主文件编号: 去重后的企业名称数}，只含至少读到一个名称的组。
 
@@ -1904,26 +1926,31 @@ def _list_entry_counts(session: Session, lists_revision: tuple) -> dict[int, int
         stamp = _time.monotonic()
         if cached and cached[0] == revision and stamp - cached[1] < LIST_COUNTS_TTL:
             return cached[2]
+        # 只在有条目的文件里算（条目连文件本来就只连得上这些，结果不变，见 _documents_with_entries）
+        listed = _documents_with_entries(session)
         # 归并表起别名：公开来源条件的子查询里也用到 document_merges，两层不混
         merge = aliased(DocumentMerge)
         master = func.coalesce(merge.canonical_id, ListEntry.document_id)
-        rows = session.execute(
-            select(master, func.count(func.distinct(ListEntry.normalized_name)))
-            .select_from(ListEntry)
-            .join(Document, Document.id == ListEntry.document_id)
-            .join(Source, Source.id == Document.source_id)
-            .outerjoin(
-                merge,
-                and_(merge.duplicate_id == ListEntry.document_id, merge.active.is_(True)),
-            )
-            .where(
-                public_condition(),
-                or_(Document.kind_override.is_(None), Document.kind_override == "名单"),
-                list_title_allowed(),
-                func.char_length(ListEntry.normalized_name) > 0,
-            )
-            .group_by(master)
-        ).all()
+        rows = (
+            session.execute(
+                select(master, func.count(func.distinct(ListEntry.normalized_name)))
+                .select_from(ListEntry)
+                .join(Document, Document.id == ListEntry.document_id)
+                .join(Source, Source.id == Document.source_id)
+                .outerjoin(
+                    merge,
+                    and_(merge.duplicate_id == ListEntry.document_id, merge.active.is_(True)),
+                )
+                .where(
+                    Document.id.in_(listed),
+                    *_entry_document_filters(),
+                    func.char_length(ListEntry.normalized_name) > 0,
+                )
+                .group_by(master)
+            ).all()
+            if listed
+            else []
+        )
         counts = {int(group): int(names) for group, names in rows}
         _LIST_COUNTS["all"] = (revision, stamp, counts)
         return counts
@@ -1943,7 +1970,8 @@ def _list_board_payload(
         return {"records": [], "stats": {"by_year": [], "by_province": [], "by_type": []}}
 
     masters = [doc.id for doc, _ in rows]
-    details = _details(session, masters)
+    # 只要发文机关：和 _details 挑同一份详情（正文最长的那份），但不把每份名单的正文都读出来
+    meta = _detail_meta(session, masters)
     if lists_revision is None:
         lists_revision = publication_revision(session, "lists")
     # 主文件都是可见文件（不是任何生效归并的副本），所以按主文件编号取到的就是它这一组的数
@@ -1951,7 +1979,7 @@ def _list_board_payload(
 
     records: list[dict[str, Any]] = []
     for doc, src in rows:
-        detail = details.get(doc.id)
+        issuer = meta.get(doc.id, (None, None))[0]
         item_type = _list_board_type(doc.title)
         item_province = "国家部委" if src.province == "国家" else src.province
         item_year = doc.publish_date.year if doc.publish_date else None
@@ -1969,9 +1997,7 @@ def _list_board_payload(
                 "title": doc.title,
                 "date": doc.publish_date.isoformat() if doc.publish_date else None,
                 "wording": wording,
-                "issuer": normalize_issuer(
-                    detail.issuer if detail and detail.issuer else src.dept_full_name
-                ),
+                "issuer": normalize_issuer(issuer if issuer else src.dept_full_name),
                 "province": item_province,
                 "city": src.city,
                 "district": src.district,
@@ -5128,23 +5154,33 @@ def lookup_lists(
     similar: list[dict] = []
     key = candidate_key(query)
     if not person and len(query) >= 4 and not query.isascii() and len(key) >= 2:
-        names = session.execute(
-            select(
-                ListEntry.normalized_name,
-                func.min(ListEntry.name),
-                func.count(func.distinct(ListEntry.document_id)),
-            )
-            .join(Document, Document.id == ListEntry.document_id)
-            .join(Source, Source.id == Document.source_id)
-            .where(
-                Source.rights_level == 1,
-                available_condition(),
-                ListEntry.normalized_name.like(f"%{_escape_like(key[:4])}%", escape="\\"),
-                ListEntry.normalized_name != query,
-            )
-            .group_by(ListEntry.normalized_name)
-            .limit(500)
-        ).all()
+        # 先只在名称索引里找出包含前 4 个字的名称（names_containing），再按名称分批精确取条目：
+        # 以前两头带通配符的 LIKE 连着文件表把整张条目表扫一遍，每次查名单都要 1 秒以上。
+        # 取的是按名称排好的前 500 个（原来的写法按名称排序分组后取前 500 个，结果一样）
+        found = names_containing(session, key[:4])
+        names = []
+        for start in range(0, len(found), NAME_BATCH):
+            names += session.execute(
+                select(
+                    ListEntry.normalized_name,
+                    func.min(ListEntry.name),
+                    func.count(func.distinct(ListEntry.document_id)),
+                )
+                .join(Document, Document.id == ListEntry.document_id)
+                .join(Source, Source.id == Document.source_id)
+                .where(
+                    Source.rights_level == 1,
+                    available_condition(),
+                    ListEntry.normalized_name.in_(found[start : start + NAME_BATCH]),
+                    ListEntry.normalized_name.like(f"%{_escape_like(key[:4])}%", escape="\\"),
+                    ListEntry.normalized_name != query,
+                )
+                .group_by(ListEntry.normalized_name)
+                .order_by(ListEntry.normalized_name)
+                .limit(500 - len(names))
+            ).all()
+            if len(names) >= 500:
+                break
         similar = sorted(
             (
                 {"name": name, "lists": n}
@@ -5179,18 +5215,23 @@ def _lookup_coverage(session: Session) -> dict[str, Any]:
     current = _time.monotonic()
     if cached and cached[0] == revision and current - cached[1] < LOOKUP_COVERAGE_TTL:
         return dict(cached[2])
-    # 收录份数和查名单页下方"比对范围"（名单看板的统计，小程序把各类型的份数加起来）是同一个数，
-    # 直接用那份统计：同一通知的几个网址归并成一份（youju.dedup，查名单结果也是这样只列一次），只算
-    # 读出了企业名称的。以前这里按文件编号数，归并在一起的两个网址都解析出条目时多算一份（11/2 完整
-    # 测试第 6 条："已收录的 231 份名单中未找到"，下方"能查的名单 230 份"）
-    stats = list_board_report(session, days=30, page=1, size=1)["stats"]
-    lists_total = sum(item["lists"] for item in stats["by_type"])
-    since = session.scalar(
-        select(func.min(Document.publish_date))
-        .select_from(ListEntry)
-        .join(Document, Document.id == ListEntry.document_id)
-        .join(Source, Source.id == Document.source_id)
-        .where(Source.rights_level == 1, available_condition(), list_title_allowed())
+    listed = _documents_with_entries(session)
+    lists_total = _lookup_lists_total(session, revision, listed)
+    # 有条目的文件里最早的发布日期：只在有条目的文件里取（和把每条条目连上文件再取最小值一样），
+    # 12/06 本机按线上规模从 1.6 秒降到几毫秒
+    since = (
+        session.scalar(
+            select(func.min(Document.publish_date))
+            .join(Source, Source.id == Document.source_id)
+            .where(
+                Document.id.in_(listed),
+                Source.rights_level == 1,
+                available_condition(),
+                list_title_allowed(),
+            )
+        )
+        if listed
+        else None
     )
     unread, partial = _unread_lists(session)
     updated = sources_updated_at(session)
@@ -5208,9 +5249,73 @@ def _lookup_coverage(session: Session) -> dict[str, Any]:
     return dict(coverage)
 
 
+def _named_list_groups(session: Session, listed: list[int]) -> set[int]:
+    """读出了企业名称的名单归并组（主文件编号）：组里至少有一条规范化名称不空、所在文件符合
+    _entry_document_filters 的条目。和 _list_entry_counts 的键是同一个集合（同样的条件，同样按
+    生效的归并关系归到主文件），但不数企业：按文件看"有没有"，几十毫秒；数企业要把全部条目
+    排序去重（12/06 本机按线上规模 1 秒以上，线上服务器更慢）。listed 是
+    _documents_with_entries 的结果。"""
+    if not listed:
+        return set()
+    named = list(
+        session.scalars(
+            select(Document.id)
+            .join(Source, Source.id == Document.source_id)
+            .where(
+                Document.id.in_(listed),
+                *_entry_document_filters(),
+                select(ListEntry.id)
+                .where(
+                    ListEntry.document_id == Document.id,
+                    func.char_length(ListEntry.normalized_name) > 0,
+                )
+                .exists(),
+            )
+        )
+    )
+    mapping = canonical_ids(session, named)
+    return {mapping.get(doc_id, doc_id) for doc_id in named}
+
+
+def _lookup_lists_total(session: Session, revision: tuple, listed: list[int]) -> int:
+    """查名单的收录份数（"已收录的 N 份名单中未找到"）。
+
+    和查名单页下方"比对范围"（名单看板的统计，小程序把各类型的份数加起来）是同一个数：同一通知的
+    几个网址归并成一份（youju.dedup，查名单结果也是这样只列一次），只算读出了企业名称的。以前这里
+    按文件编号数，归并在一起的两个网址都解析出条目时多算一份（11/2 完整测试第 6 条："已收录的
+    231 份名单中未找到"，下方"能查的名单 230 份"）。
+
+    取法和名单看板一样，只是不为这一个数重算整个看板（读全部名单的正文、把全部条目排序去重，
+    12/06 线上数据刚推完时查名单要等 27 秒，大半在这里）：看板统计有缓存（list_board_report
+    同一个键）就直接加；没有就数看板的名单行（_list_board_payload 的 rows）里，归并组读出了企业
+    名称的——企业数有缓存（_list_entry_counts 同一个版本）就看它的键，没有就用
+    _named_list_groups。"""
+    key = (30, None, "", "", now().astimezone(_TZ).date(), revision)
+    board = _REPORT_CACHE.get(key)
+    if board and _time.monotonic() - board[0] < REPORT_CACHE_TTL:
+        return sum(item["lists"] for item in board[1]["stats"]["by_type"])
+    counts = _LIST_COUNTS.get("all")
+    if (
+        counts
+        and counts[0] == (revision, list_count_revision(session))
+        and _time.monotonic() - counts[1] < LIST_COUNTS_TTL
+    ):
+        named = set(counts[2])
+    else:
+        named = _named_list_groups(session, listed)
+    rows = session.scalars(_base().where(_kind_is(["名单"])).with_only_columns(Document.id))
+    return sum(1 for doc_id in rows if doc_id in named)
+
+
 def _unread_lists(session: Session) -> tuple[int, int]:
     """公开的名单文件里，没读出企业名称的份数（扫描件、旧格式、表格没认出来、详情取不到）、
-    只读了前面一部分的份数（PDF 超过页数上限）。"""
+    只读了前面一部分的份数（PDF 超过页数上限）。
+
+    只在有解析记录的文件里判断（先取这些编号；连解析记录本来就只连得上这些，结果不变）：
+    数据库有时会先把全部文件逐个比标题排除词，12/06 本机按线上规模一次要 1.3 秒，这样几十毫秒。"""
+    parsed = list(session.scalars(select(ListParse.document_id).distinct()))
+    if not parsed:
+        return 0, 0
     has_entries = (
         select(ListEntry.id).where(ListEntry.document_id == ListParse.document_id).exists()
     )
@@ -5219,6 +5324,7 @@ def _unread_lists(session: Session) -> tuple[int, int]:
         .join(Document, Document.id == ListParse.document_id)
         .join(Source, Source.id == Document.source_id)
         .where(
+            Document.id.in_(parsed),
             Source.rights_level == 1,
             available_condition(),
             or_(Document.kind_override.is_(None), Document.kind_override == "名单"),

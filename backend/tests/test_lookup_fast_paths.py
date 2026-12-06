@@ -1,0 +1,503 @@
+"""查名单提速（12/06）：换了取法，返回的内容和改前一样。
+
+- 收录份数（"已收录的 N 份"）：看板统计有缓存、只有企业数有缓存、都没有，三种情况都等于名单看板
+  各类型份数之和；"读出了企业名称的归并组"和企业数的键是同一个集合。
+- 最早日期、没读出和没读全的份数：先取有条目、有解析记录的文件编号再判断，和改前的写法一样。
+- 名单看板的发文机关：只取发文机关，和改前读整份详情时挑同一份。
+- 简称候选、相近名称：先在名称索引里找、再按名称分批取，分批大小不影响结果；相近名称照旧只看
+  按名称排在前面的 500 个。
+"""
+
+from datetime import UTC, date, datetime
+from zoneinfo import ZoneInfo
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import func, or_, select
+
+from youju.api import v1
+from youju.api.app import app
+from youju.db import get_session
+from youju.issuer import normalize_issuer
+from youju.lists import lookup as lookup_module
+from youju.lists.lookup import list_title_allowed
+from youju.models import Document, DocumentDetail, DocumentMerge, ListEntry, ListParse, Source
+from youju.report_revision import publication_revision
+from youju.takedown import available_condition
+
+NOW = datetime(2026, 9, 27, 10, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+MISS = "某某不存在科技有限公司"
+
+
+@pytest.fixture
+def client(session_factory, monkeypatch):
+    def override():
+        with session_factory() as session:
+            yield session
+
+    monkeypatch.setattr(v1, "now", lambda: NOW)
+    monkeypatch.setattr(v1, "_limit_lookup", lambda request: None)
+    app.dependency_overrides[get_session] = override
+    yield TestClient(app)
+    app.dependency_overrides.clear()
+
+
+def _source(session, province: str, rights_level: int, host: str) -> Source:
+    source = Source(
+        level="省级",
+        province=province,
+        dept="科技",
+        dept_full_name=f"{province}省科学技术厅",
+        column_name="通知",
+        url=f"https://{host}/notice",
+        rights_level=rights_level,
+    )
+    session.add(source)
+    session.flush()
+    return source
+
+
+def _doc(session, source: Source, key: str, title: str, published: date, **extra) -> int:
+    host = source.url.split("/")[2]
+    stamp = datetime.now(UTC)
+    document = Document(
+        source_id=source.id,
+        url=f"https://{host}/{key}.html",
+        url_key=f"{host}/{key}.html",
+        title=title,
+        publish_date=published,
+        first_seen_at=stamp,
+        last_seen_at=stamp,
+        **extra,
+    )
+    session.add(document)
+    session.flush()
+    return document.id
+
+
+def _entry(document_id: int, name: str, sequence: str) -> ListEntry:
+    return ListEntry(
+        document_id=document_id,
+        source_url=f"https://example.gov.cn/{document_id}.pdf",
+        name=name,
+        normalized_name=name,
+        sequence=sequence,
+        category="企业",
+    )
+
+
+def _merge(duplicate: int, canonical: int, active: bool = True) -> DocumentMerge:
+    return DocumentMerge(
+        duplicate_id=duplicate, canonical_id=canonical, active=active, match_key="same"
+    )
+
+
+def _parse(document_id: int, failure_reason: str | None = None) -> ListParse:
+    return ListParse(
+        document_id=document_id,
+        source_url=f"https://example.gov.cn/{document_id}.pdf",
+        source_kind="pdf",
+        status="ok",
+        failure_reason=failure_reason,
+        attempted_at=datetime.now(UTC),
+    )
+
+
+@pytest.fixture
+def lists_data(session) -> dict[str, int]:
+    """各种口径的名单：归并、只有副本读出名称、二级来源和一级来源归并、副本是二级来源、标题排除、
+    人工改类型、空名称、下架（主文件、单份）、归并停用；带解析记录和详情。"""
+    pub = _source(session, "山东", 1, "pub.example.gov.cn")
+    priv = _source(session, "江苏", 2, "priv.example.gov.cn")
+    day = date(2026, 9, 20)
+    taken = datetime(2026, 9, 1, tzinfo=UTC)
+    high_title = "山东省2026年高新技术企业名单公示"
+    ids = {
+        "high": _doc(session, pub, "high", high_title, day),
+        "high_dup": _doc(session, pub, "high_dup", high_title, day),
+        # 主文件自己没读出名称，副本读出了：这一组算读出了
+        "special": _doc(session, pub, "special", "山东省2026年拟入选专精特新企业名单公布", day),
+        "special_dup": _doc(
+            session, pub, "special_dup", "山东省2026年拟入选专精特新企业名单公布", day
+        ),
+        "green": _doc(session, pub, "green", "山东省2026年绿色工厂名单公示", date(2026, 1, 8)),
+        # 二级来源的主文件，和一级来源的副本归并：整组公开
+        "jiangsu": _doc(session, priv, "jiangsu", "江苏省2026年高新技术企业名单公布", day),
+        "jiangsu_twin": _doc(session, pub, "jiangsu_twin", "江苏省2026年高新技术企业名单公布", day),
+        "priv_only": _doc(
+            session, priv, "priv_only", "江苏省2026年科技型中小企业名单公布", date(2026, 1, 7)
+        ),
+        "punitive": _doc(
+            session, pub, "punitive", "山东省2026年严重失信企业名单公示", date(2026, 1, 5)
+        ),
+        "blank": _doc(session, pub, "blank", "山东省2026年科技型中小企业名单公布", day),
+        "override_other": _doc(
+            session,
+            pub,
+            "override_other",
+            "山东省2026年高新技术企业补充名单公示",
+            date(2026, 3, 1),
+            kind_override="政策",
+        ),
+        "override_list": _doc(
+            session,
+            pub,
+            "override_list",
+            "关于公布2026年度创新型企业评价结果的通知",
+            day,
+            kind_override="名单",
+        ),
+        "gone": _doc(
+            session,
+            pub,
+            "gone",
+            "山东省2026年专精特新企业名单公示",
+            date(2026, 1, 6),
+            taken_down_at=taken,
+        ),
+        "gone_master": _doc(
+            session,
+            pub,
+            "gone_master",
+            "山东省2026年专精特新企业名单公示（第二批）",
+            day,
+            taken_down_at=taken,
+        ),
+        "gone_master_dup": _doc(
+            session, pub, "gone_master_dup", "山东省2026年专精特新企业名单公示（第二批）", day
+        ),
+        "batch2": _doc(session, pub, "batch2", "山东省2026年高新技术企业名单公示（第二批）", day),
+        "batch2_old": _doc(
+            session, pub, "batch2_old", "山东省2026年高新技术企业名单公示（第二批）", day
+        ),
+        # 副本是二级来源（它自己不公开）：主文件这一组没有能公开的名称
+        "lvl2_master": _doc(
+            session, pub, "lvl2_master", "山东省2026年科技型中小企业名单公示（第二批）", day
+        ),
+        "lvl2_dup": _doc(
+            session, priv, "lvl2_dup", "山东省2026年科技型中小企业名单公示（第二批）", day
+        ),
+    }
+    session.add_all(
+        [
+            _merge(ids["high_dup"], ids["high"]),
+            _merge(ids["special_dup"], ids["special"]),
+            _merge(ids["jiangsu_twin"], ids["jiangsu"]),
+            _merge(ids["gone_master_dup"], ids["gone_master"]),
+            _merge(ids["batch2_old"], ids["batch2"], active=False),
+            _merge(ids["lvl2_dup"], ids["lvl2_master"]),
+        ]
+    )
+    names = {
+        "high": ["甲公司", "乙公司"],
+        "high_dup": ["甲公司", "丙公司"],
+        "special_dup": ["丁公司"],
+        "jiangsu": ["不公开公司"],
+        "jiangsu_twin": ["戊公司"],
+        "priv_only": ["己公司"],
+        "punitive": ["庚公司"],
+        "blank": [""],
+        "override_other": ["辛公司"],
+        "override_list": ["壬公司"],
+        "gone": ["癸公司"],
+        "gone_master_dup": ["子公司"],
+        "batch2": ["丑公司"],
+        "batch2_old": ["寅公司"],
+        "lvl2_dup": ["卯公司"],
+    }
+    session.add_all(
+        _entry(ids[key], name, str(i))
+        for key, values in names.items()
+        for i, name in enumerate(values)
+    )
+    session.add_all(
+        [
+            _parse(ids["high"], "PDF 共 120 页，仅解析前 50 页"),
+            _parse(ids["green"]),  # 没读出名称
+            _parse(ids["special"]),  # 没读出名称（副本读出了，主文件自己仍算没读出）
+            _parse(ids["punitive"]),
+            _parse(ids["priv_only"]),
+            _parse(ids["gone"]),
+            _parse(ids["lvl2_master"]),
+        ]
+    )
+    # 发文机关：同一组里正文最长的那份详情的；没有就用来源的机关名称
+    stamp = datetime.now(UTC)
+    session.add_all(
+        [
+            DocumentDetail(
+                document_id=ids["high"],
+                body_text="短",
+                issuer="山东省工业和信息化厅",
+                fetched_at=stamp,
+                status="ok",
+            ),
+            DocumentDetail(
+                document_id=ids["high_dup"],
+                body_text="较长的正文" * 10,
+                issuer="山东省科学技术厅 山东省财政厅",
+                fetched_at=stamp,
+                status="ok",
+            ),
+            DocumentDetail(
+                document_id=ids["batch2"],
+                body_text="正文",
+                issuer="",
+                fetched_at=stamp,
+                status="ok",
+            ),
+        ]
+    )
+    session.commit()
+    return ids
+
+
+def _clear() -> None:
+    v1._LOOKUP_COVERAGE.clear()
+    v1._REPORT_CACHE.clear()
+    v1._LIST_COUNTS.clear()
+
+
+def _coverage(client) -> dict:
+    v1._LOOKUP_COVERAGE.clear()
+    response = client.get("/api/v1/lists/lookup", params={"q": MISS})
+    assert response.status_code == 200
+    return response.json()["coverage"]
+
+
+def _board(client, days: int = 30) -> dict:
+    return client.get("/api/v1/reports/lists", params={"days": days, "size": 100}).json()
+
+
+def _scope(client) -> int:
+    return sum(item["lists"] for item in _board(client)["stats"]["by_type"])
+
+
+def _not_here(*args, **kwargs):
+    raise AssertionError("这种缓存状态下不该走到这里")
+
+
+def test_coverage_lists_is_the_board_scope_in_every_cache_state(
+    client, lists_data, session, monkeypatch
+):
+    ids = lists_data
+    listed = v1._documents_with_entries(session)
+    revision = publication_revision(session, "lists")
+    named = v1._named_list_groups(session, listed)
+    assert named == set(v1._list_entry_counts(session, revision))
+    assert named == {
+        ids[key]
+        for key in (
+            "high",
+            "special",
+            "jiangsu",
+            "override_list",
+            "batch2",
+            "batch2_old",
+        )
+    }  # gone_master：主文件下架，整组不公开，副本读出的名称也不算
+    _clear()
+    scope = _scope(client)
+    assert scope == 6
+
+    # 都没缓存（刚推完数据）：不为这一个数去数每份名单的企业
+    _clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(v1, "_list_entry_counts", _not_here)
+        assert _coverage(client)["lists"] == scope
+
+    # 看板统计有缓存（同一个键）：直接加
+    _clear()
+    _scope(client)
+    with monkeypatch.context() as patch:
+        patch.setattr(v1, "_list_entry_counts", _not_here)
+        patch.setattr(v1, "_named_list_groups", _not_here)
+        assert _coverage(client)["lists"] == scope
+
+    # 只有企业数有缓存（看板别的筛选刚算过）：看它的键
+    _clear()
+    _board(client, days=90)
+    with monkeypatch.context() as patch:
+        patch.setattr(v1, "_named_list_groups", _not_here)
+        assert _coverage(client)["lists"] == scope
+
+    # 数据变了，缓存的企业数版本对不上：不用它
+    session.add(_entry(ids["green"], "绿色公司", "1"))
+    session.commit()
+    v1._REPORT_CACHE.clear()
+    assert _coverage(client)["lists"] == scope + 1 == _scope(client)
+
+
+def test_coverage_since_and_unread_same_as_before(client, lists_data, session):
+    """最早日期：有条目、一级来源、没下架、标题不排除的文件里最早的发布日期（人工改成别的类型的
+    也算，和改前一样）；没读出、没读全的份数：有解析记录的公开名单里的。都和改前的写法比。"""
+    ids = lists_data
+    old_since = session.scalar(
+        select(func.min(Document.publish_date))
+        .select_from(ListEntry)
+        .join(Document, Document.id == ListEntry.document_id)
+        .join(Source, Source.id == Document.source_id)
+        .where(Source.rights_level == 1, available_condition(), list_title_allowed())
+    )
+    has_entries = (
+        select(ListEntry.id).where(ListEntry.document_id == ListParse.document_id).exists()
+    )
+    old_base = (
+        select(func.count(func.distinct(ListParse.document_id)))
+        .join(Document, Document.id == ListParse.document_id)
+        .join(Source, Source.id == Document.source_id)
+        .where(
+            Source.rights_level == 1,
+            available_condition(),
+            or_(Document.kind_override.is_(None), Document.kind_override == "名单"),
+            list_title_allowed(),
+        )
+    )
+    old_unread = session.scalar(old_base.where(~has_entries))
+    old_partial = session.scalar(
+        old_base.where(has_entries, ListParse.failure_reason.like("%仅解析前%"))
+    )
+    coverage = _coverage(client)
+    assert coverage["since"] == old_since.isoformat() == "2026-03-01"
+    assert (coverage["unreadLists"], coverage["partialLists"]) == (old_unread, old_partial)
+    assert (old_unread, old_partial) == (3, 1)  # 绿色工厂、专精特新主文件、二级副本的主文件；高新
+
+    session.add(_entry(ids["green"], "绿色公司", "1"))
+    session.commit()
+    coverage = _coverage(client)
+    assert coverage["since"] == "2026-01-08"
+    assert coverage["unreadLists"] == 2
+
+
+def test_coverage_without_any_entries_or_parses(client, session):
+    _source(session, "山东", 1, "pub.example.gov.cn")
+    session.commit()
+    coverage = _coverage(client)
+    assert (coverage["lists"], coverage["since"]) == (0, None)
+    assert (coverage["unreadLists"], coverage["partialLists"]) == (0, 0)
+
+
+def test_board_issuer_is_from_the_same_detail_as_before(client, lists_data, session):
+    ids = lists_data
+    details = v1._details(session, [ids["high"], ids["batch2"], ids["special"]])
+    records = {int(item["id"]): item for item in _board(client)["recent"]["items"]}
+    assert details[ids["high"]].document_id == ids["high_dup"]  # 正文最长的那份
+    assert records[ids["high"]]["issuer"] == normalize_issuer(details[ids["high"]].issuer)
+    assert records[ids["high"]]["issuer"] == "山东省科学技术厅、山东省财政厅"
+    # 详情没写发文机关、没有详情：用来源的机关名称
+    assert records[ids["batch2"]]["issuer"] == "山东省科学技术厅"
+    assert records[ids["special"]]["issuer"] == "山东省科学技术厅"
+
+
+@pytest.fixture
+def names_data(session) -> dict[str, int]:
+    pub = _source(session, "山东", 1, "pub.example.gov.cn")
+    priv = _source(session, "江苏", 2, "priv.example.gov.cn")
+    day = date(2026, 9, 20)
+    ids = {
+        "a": _doc(session, pub, "a", "山东省2026年高新技术企业名单公示", day),
+        "b": _doc(session, pub, "b", "山东省2026年专精特新企业名单公示", day),
+        "hidden": _doc(session, priv, "hidden", "江苏省2026年高新技术企业名单公示", day),
+        "punitive": _doc(session, pub, "punitive", "山东省2026年严重失信企业名单公示", day),
+    }
+    names = {
+        "a": [
+            "星河科技有限公司",
+            "星河电子有限公司",
+            "青岛星河科技有限公司",
+            "山东星河科技有限公司",
+            "星河研究院",
+            "星河(青岛)科技有限公司",
+            "星河集团有限公司",
+            "星河%科技有限公司",
+        ],
+        "b": ["星河科技有限公司", "上海星河软件有限公司", "星河一号"],
+        "hidden": ["星河隐秘有限公司"],
+        "punitive": ["星河失信有限公司"],
+    }
+    session.add_all(
+        _entry(ids[key], name, str(i))
+        for key, values in names.items()
+        for i, name in enumerate(values)
+    )
+    session.commit()
+    return ids
+
+
+def _set_batch(monkeypatch, size: int) -> None:
+    monkeypatch.setattr(lookup_module, "NAME_BATCH", size)
+    monkeypatch.setattr(v1, "NAME_BATCH", size)
+
+
+def _answers(client) -> list:
+    out = []
+    for query in (
+        "星河",
+        "星河科技",
+        "星河科技股份有限公司",
+        "青岛星河科技股份有限公司",
+        "星河%科",
+    ):
+        body = client.get("/api/v1/lists/lookup", params={"q": query}).json()
+        out.append((query, body["candidates"], body["similar"]))
+    return out
+
+
+def test_name_lookups_do_not_depend_on_batch_size(client, names_data, session, monkeypatch):
+    expected = _answers(client)
+    by_query = {query: (candidates, similar) for query, candidates, similar in expected}
+    # 公开的、标题不排除的、像企业或机构的；以这个词开头的在前，再按长度、字典序
+    assert by_query["星河"][0] == [
+        "星河研究院",
+        "星河电子有限公司",
+        "星河科技有限公司",
+        "星河集团有限公司",
+        "星河%科技有限公司",
+        "星河(青岛)科技有限公司",
+        "上海星河软件有限公司",
+        "山东星河科技有限公司",
+        "青岛星河科技有限公司",
+    ]
+    # 通配符按字面找
+    assert by_query["星河%科"] == (["星河%科技有限公司"], [])
+    assert by_query["星河科技股份有限公司"] == ([], [{"name": "星河科技有限公司", "lists": 2}])
+    assert by_query["青岛星河科技股份有限公司"] == (
+        [],
+        [{"name": "青岛星河科技有限公司", "lists": 1}],
+    )
+    for size in (1, 2, 3):
+        with monkeypatch.context() as patch:
+            _set_batch(patch, size)
+            assert _answers(client) == expected
+    # 数据库里只取前 CANDIDATE_ROWS 行再校验：分批取时凑够就停，和一次取完再截一样
+    with monkeypatch.context() as patch:
+        patch.setattr(lookup_module, "CANDIDATE_ROWS", 3)
+        cut = lookup_module.lookup_name_candidates(session, "星河")
+        assert cut == ["星河研究院", "星河电子有限公司"]  # 前 3 行里"星河一号"像人名，不列
+        for size in (1, 2):
+            _set_batch(patch, size)
+            assert lookup_module.lookup_name_candidates(session, "星河") == cut
+
+
+def test_similar_names_look_at_the_first_500_names_only(client, names_data, session, monkeypatch):
+    """相近名称照旧只看按名称排在前面的 500 个：这 520 个带编号的都排在"星河科技有限公司"前面，
+    它就不再列出（改前的写法也是这样）。"""
+    query = "星河科技股份有限公司"
+    session.add_all(
+        _entry(names_data["a"], f"星河科技{i:03d}有限公司", str(100 + i)) for i in range(520)
+    )
+    session.commit()
+    for size in (1000, 500, 499, 7):
+        with monkeypatch.context() as patch:
+            _set_batch(patch, size)
+            body = client.get("/api/v1/lists/lookup", params={"q": query}).json()
+            assert body["similar"] == []
+    session.execute(
+        ListEntry.__table__.delete().where(ListEntry.normalized_name.like("星河科技0%"))
+    )
+    session.execute(
+        ListEntry.__table__.delete().where(ListEntry.normalized_name.like("星河科技1%"))
+    )
+    session.commit()
+    body = client.get("/api/v1/lists/lookup", params={"q": query}).json()
+    assert body["similar"] == [{"name": "星河科技有限公司", "lists": 2}]

@@ -234,6 +234,26 @@ def lookup_list_matches(
 
 # 简称候选：数据库里按名称去重、排好序后最多取这么多行，再逐个做企业/机构校验
 CANDIDATE_ROWS = 200
+# 按名称分批精确取条目时，一批最多这么多个名称（IN 列表不至于太长）
+NAME_BATCH = 1000
+
+
+def names_containing(session: Session, part: str) -> list[str]:
+    """名单条目里名称（规范化后）包含 part 的全部名称，去重，按名称排好（和数据库里 ORDER BY
+    名称一致：名称列是 utf8mb4_0900_bin，按字符编码比较，和 Python 比较字符串一样）。
+
+    两头带通配符的 LIKE 用不上索引，只能逐行看。这里只读名称索引（ix_list_entries_normalized_name，
+    里面只有名称和条目编号），不连文件表、不读整行：12/06 本机按线上规模（61 万条）实测约 0.1 秒，
+    原来连着文件表把整张条目表扫一遍要 1–1.5 秒（线上服务器上更慢）。不看公开口径，
+    调用方再按这些名称精确取条目（走同一个索引），照原来的口径过滤、排序。"""
+    escaped = part.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+    return sorted(
+        session.scalars(
+            select(ListEntry.normalized_name)
+            .distinct()
+            .where(ListEntry.normalized_name.like(f"%{escaped}%", escape="!"))
+        )
+    )
 
 
 def lookup_name_candidates(session: Session, value: str, *, limit: int = 20) -> list[str]:
@@ -242,31 +262,44 @@ def lookup_name_candidates(session: Session, value: str, *, limit: int = 20) -> 
     去重后以这个词开头的排前面，再按名称长度、字典序排，最多 20 个。
     查全部名单条目，不只看最近的（10/9 本机 20 万条实测：
     "海尔"查全部有 27 个候选，只查最近 2 万条只有 3 个）。两头带通配符的 LIKE 用不上索引，
-    要把名称列扫一遍（本机约 0.2 秒），所以去重、排序、取前 CANDIDATE_ROWS 行都在数据库里做，
-    不把命中的行全取回来；接口另有限流。条目入库时已校验是企业或机构，这里再校验一次，
-    防遗留的个人条目。LIKE 模式参数化，通配符和转义符先转义。
+    先用 names_containing 只在名称索引里找出包含这个词的名称，再按名称分批精确取条目，
+    公开口径、去重、排序、取前 CANDIDATE_ROWS 行仍在数据库里做，不把命中的行全取回来；
+    接口另有限流。分批时按 SQL 同一个排序（以这个词开头的在前、名称长度、名称）依次取，
+    凑够 CANDIDATE_ROWS 行就停，和一次查全部再取前 CANDIDATE_ROWS 行结果一样。
+    条目入库时已校验是企业或机构，这里再校验一次，防遗留的个人条目。LIKE 模式参数化，
+    通配符和转义符先转义。
     """
     query = normalize_name(value)
     if len(query) < 2:
         return []
     escaped = query.replace("!", "!!").replace("%", "!%").replace("_", "!_")
-    rows = session.execute(
-        _public_entries(
-            select(
-                ListEntry.normalized_name,
-                func.min(ListEntry.name),
-                func.min(ListEntry.credit_code),
-            )
-        )
-        .where(ListEntry.normalized_name.like(f"%{escaped}%", escape="!"))
-        .group_by(ListEntry.normalized_name)
-        .order_by(
-            ListEntry.normalized_name.like(f"{escaped}%", escape="!").desc(),
-            func.char_length(ListEntry.normalized_name),
-            ListEntry.normalized_name,
-        )
-        .limit(CANDIDATE_ROWS)
+    found = sorted(
+        names_containing(session, query), key=lambda n: (not n.startswith(query), len(n), n)
     )
+    rows = []
+    for start in range(0, len(found), NAME_BATCH):
+        rows += session.execute(
+            _public_entries(
+                select(
+                    ListEntry.normalized_name,
+                    func.min(ListEntry.name),
+                    func.min(ListEntry.credit_code),
+                )
+            )
+            .where(
+                ListEntry.normalized_name.in_(found[start : start + NAME_BATCH]),
+                ListEntry.normalized_name.like(f"%{escaped}%", escape="!"),
+            )
+            .group_by(ListEntry.normalized_name)
+            .order_by(
+                ListEntry.normalized_name.like(f"{escaped}%", escape="!").desc(),
+                func.char_length(ListEntry.normalized_name),
+                ListEntry.normalized_name,
+            )
+            .limit(CANDIDATE_ROWS - len(rows))
+        ).all()
+        if len(rows) >= CANDIDATE_ROWS:
+            break
     # 以这个词开头的排前面（"海尔智家"先于"上海尔控科技"），再按名称长度、字典序
     names = [
         (not normalized.startswith(query), len(name), name)
