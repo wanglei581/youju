@@ -5300,7 +5300,7 @@ def _named_list_groups(session: Session, listed: list[int]) -> set[int]:
     """读出了企业名称的名单归并组（主文件编号）：组里至少有一条规范化名称不空、所在文件符合
     _entry_document_filters 的条目。和 _list_entry_counts 的键是同一个集合（同样的条件，同样按
     生效的归并关系归到主文件），但不数企业：按文件看"有没有"，几十毫秒；数企业要把全部条目
-    排序去重（12/06 本机按线上规模 1 秒以上，线上服务器更慢）。listed 是
+    排序去重（12/06 本机按线上规模 1 秒以上）。listed 是
     _documents_with_entries 的结果。"""
     if not listed:
         return set()
@@ -5333,7 +5333,7 @@ def _lookup_lists_total(session: Session, revision: tuple, listed: list[int]) ->
     231 份名单中未找到"，下方"能查的名单 230 份"）。
 
     取法和名单看板一样，只是不为这一个数重算整个看板（读全部名单的正文、把全部条目排序去重，
-    12/06 线上数据刚推完时查名单要等 27 秒，大半在这里）：看板统计有缓存（list_board_report
+    数据刚推完、缓存都失效时，查名单的时间大半花在这里）：看板统计有缓存（list_board_report
     同一个键）就直接加；没有就数看板的名单行（_list_board_payload 的 rows）里，归并组读出了企业
     名称的——企业数有缓存（_list_entry_counts 同一个版本）就看它的键，没有就用
     _named_list_groups。
