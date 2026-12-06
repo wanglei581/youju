@@ -9,7 +9,8 @@
   相近名称照旧只看按名称排在前面的 500 个。
 - 名单看板的企业数仍是一条查询（先读有条目的文件编号再连文件）：先取数据版本再汇总，中间别的连接
   提交了条目也照样算进去；连接顺序提示不出警告。
-- 整次查名单在同一个一致性快照里读：数据推送在几步之间提交，这一次照旧看到提交前的数据。
+- 整次查名单在同一个一致性快照里读：数据推送在几步之间提交，这一次照旧看到提交前的数据；
+  紧急下架也一样，下一次请求马上就不列了。
 """
 
 import copy
@@ -960,6 +961,57 @@ def test_lookup_reads_one_snapshot_while_data_is_pushed(
     # 快照只管查名单这一次：连接还回去以后照旧是读已提交
     with session_factory() as other:
         assert other.scalar(text("SELECT @@transaction_isolation")) == "READ-COMMITTED"
+
+
+def test_takedown_during_a_lookup_shows_from_the_next_lookup(
+    client, names_data, session_factory, monkeypatch
+):
+    """请求进行中别处提交的紧急下架：这一次整次请求按开头那一刻的数据，还会列出（改前取完详情之后才
+    提交的下架也一样，而且改前一次请求要几秒到二十几秒）；下一次请求马上就不列了，中间没有缓存挡着。"""
+    ids = names_data
+
+    def get(q):
+        return client.get("/api/v1/lists/lookup", params={"q": q})
+
+    def lookup(q):
+        return get(q).json()
+
+    def taken_down(other):
+        other.add(
+            EmergencyTakedown(
+                document_id=ids["b"],
+                url_key="pub.example.gov.cn/b.html",
+                batch=f"{99:032x}",
+                reason="投诉",
+                note="测试",
+                created_by="测试",
+            )
+        )
+
+    found = lookup("上海星河软件有限公司")["items"]
+    assert [item["id"] for item in found] == [str(ids["b"])]
+    assert lookup("上海星河")["candidates"] == ["上海星河软件有限公司"]
+    assert {"name": "星河科技有限公司", "lists": 2} in lookup("星河科技股份有限公司")["similar"]
+
+    original = v1.lookup_list_matches
+    done = []
+
+    def matched_then_taken_down(session, *args, **kwargs):
+        result = original(session, *args, **kwargs)
+        if not done:
+            with session_factory() as other:
+                taken_down(other)
+                other.commit()
+            done.append(True)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(v1, "lookup_list_matches", matched_then_taken_down)
+        assert lookup("上海星河软件有限公司")["items"] == found
+    assert done
+    assert lookup("上海星河软件有限公司")["items"] == []
+    assert get("上海星河").status_code == 422  # 没有公开的名称包含它了，和别的查不到的简称一样
+    assert {"name": "星河科技有限公司", "lists": 1} in lookup("星河科技股份有限公司")["similar"]
 
 
 def test_coverage_reads_one_snapshot_while_data_is_pushed(
