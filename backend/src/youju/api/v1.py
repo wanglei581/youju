@@ -117,6 +117,8 @@ def _snapshot_session(session: Annotated[Session, Depends(get_session)]) -> Sess
     # 查名单一次请求要分好几步查（先找名称再按名称取条目、收录范围分几条统计）：整次请求在同一个
     # 一致性快照里读（可重复读），数据推送中途提交，前后几步也看到同一份数据。默认连接是读已提交，
     # 必须在第一次查询前设好；execution_options 随连接还回连接池恢复默认隔离，不影响别的接口。
+    # 进程里的缓存（收录范围、名单看板、企业数）是各请求共用的，和以前一样按数据版本认，不归这个
+    # 快照管。
     if session.in_transaction():
         raise RuntimeError("一致性快照必须在首次数据库访问前建立")
     session.connection(execution_options={"isolation_level": "REPEATABLE READ"})

@@ -438,6 +438,15 @@ def test_coverage_with_changes_the_version_does_not_track(client, lists_data, se
     assert not v1._REPORT_CACHE
     assert _scope(client) == before
 
+    # 冷的时候先查名单，接着来源公开级别变了，收录范围的 60 秒缓存过期后再查：改前沿用第一次查名单
+    # 顺带存下的看板（最多 5 分钟，还是旧数）；现在按现在的数据算，和看板一样（PR 里写明的有意
+    # 不同：只会更新，不会更旧）
+    _clear()
+    assert _coverage(client)["lists"] == before
+    session.get(Source, private).rights_level = 1
+    session.commit()
+    assert _coverage(client)["lists"] == before + 2 == _scope(client)
+
 
 def test_coverage_since_and_unread_same_as_before(client, lists_data, session):
     """最早日期：有条目、一级来源、没下架、标题不排除的文件里最早的发布日期（人工改成别的类型的
