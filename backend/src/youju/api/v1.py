@@ -5156,7 +5156,10 @@ def lookup_lists(
     if not person and len(query) >= 4 and not query.isascii() and len(key) >= 2:
         # 先只在名称索引里找出包含前 4 个字的名称（names_containing），再按名称分批精确取条目：
         # 以前两头带通配符的 LIKE 连着文件表把整张条目表扫一遍，每次查名单都要 1 秒以上。
-        # 取的是按名称排好的前 500 个（原来的写法按名称排序分组后取前 500 个，结果一样）
+        # 取的是按名称排好的前 500 个，和原来的写法一样：原来没写 ORDER BY，但 MySQL 8.0 对带
+        # COUNT(DISTINCT) 的分组从不用临时表，总是先按名称排好（走名称索引或先排序）再分组，输出
+        # 就是名称顺序（12/06 本机实测：不让走名称索引、再加 SQL_SMALL_RESULT 要它用临时表也一样；
+        # 不带 DISTINCT 的才改用临时表、输出不按名称）
         found = names_containing(session, key[:4])
         names = []
         for start in range(0, len(found), NAME_BATCH):

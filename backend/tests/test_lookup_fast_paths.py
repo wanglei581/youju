@@ -376,6 +376,34 @@ def test_coverage_lists_is_the_board_scope_in_every_cache_state(
     assert _coverage(client)["lists"] == scope + 1 == _scope(client)
 
 
+def test_coverage_with_changes_the_version_does_not_track(client, lists_data, session):
+    """来源公开级别这类数据版本管不到的改动：看板缓存还在时，收录份数和看板一样沿用缓存（和改前
+    一样）；看板缓存过期后两边都按现在的数据算。冷的时候查名单只算这个数、不存整份看板，之后看板
+    自己算，两边一样，不会比改前更旧。"""
+    private = session.get(Document, lists_data["priv_only"]).source_id
+    _clear()
+    before = _scope(client)
+    assert _coverage(client)["lists"] == before == 7
+
+    session.get(Source, private).rights_level = 1  # 江苏那几份公开了
+    session.commit()
+    # 看板缓存还在（版本没变）：两边都沿用缓存
+    assert _coverage(client)["lists"] == before == _scope(client)
+    # 看板缓存过期：两边都按现在的数据算（企业数的缓存版本含来源公开级别，也不用旧的）
+    for key, (stamp, result) in list(v1._REPORT_CACHE.items()):
+        v1._REPORT_CACHE[key] = (stamp - v1.REPORT_CACHE_TTL, result)
+    after = _coverage(client)["lists"]
+    assert after == _scope(client) == before + 2  # 江苏科技型中小企业那份、二级副本那一组
+
+    # 冷的时候先查名单：不存看板；看板随后自己算，和查名单一样
+    session.get(Source, private).rights_level = 2
+    session.commit()
+    _clear()
+    assert _coverage(client)["lists"] == before
+    assert not v1._REPORT_CACHE
+    assert _scope(client) == before
+
+
 def test_coverage_since_and_unread_same_as_before(client, lists_data, session):
     """最早日期：有条目、一级来源、没下架、标题不排除的文件里最早的发布日期（人工改成别的类型的
     也算，和改前一样）；没读出、没读全的份数：有解析记录的公开名单里的。都和改前的写法比。"""
