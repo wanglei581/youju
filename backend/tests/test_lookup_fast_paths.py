@@ -6,14 +6,16 @@
 - 名单看板的发文机关：只取发文机关，和改前读整份详情时挑同一份（正文一样长时也是）。
 - 简称候选、相近名称：先在名称索引里一页一页找（一次最多取 NAME_BATCH 个名称）、再按这一页的名称
   取条目，每页大小不影响结果；最多查 NAME_PAGES 页，公开的名称太稀时改用改前的一条查询，结果也一样；
-  相近名称照旧只看按名称排在前面的 500 个。
+  相近名称照旧只看按名称排在前面的 500 个；凑够就不再往下取。
 - 名单看板的企业数仍是一条查询（先读有条目的文件编号再连文件）：先取数据版本再汇总，中间别的连接
   提交了条目也照样算进去；连接顺序提示不出警告。
 - 整次查名单在同一个一致性快照里读：数据推送在几步之间提交，这一次照旧看到提交前的数据；
   紧急下架也一样，下一次请求马上就不列了。
+- 被拒的请求（参数不对、被限流）不碰数据库：快照在限流之后才设。
 """
 
 import copy
+from collections import deque
 from datetime import UTC, date, datetime
 from zoneinfo import ZoneInfo
 
@@ -42,6 +44,10 @@ from youju.takedown import available_condition
 
 NOW = datetime(2026, 9, 27, 10, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
 MISS = "某某不存在科技有限公司"
+
+
+# client 夹具把限流换成空的；被拒请求那条测试要用真的
+_LIMIT_LOOKUP = v1._limit_lookup
 
 
 @pytest.fixture
@@ -811,6 +817,42 @@ def test_similar_names_look_at_the_first_500_names_only(client, names_data, sess
     assert body["similar"][0] == {"name": "星河科技有限公司", "lists": 2}
 
 
+def test_name_lookups_stop_once_they_have_enough(client, names_data, session, monkeypatch):
+    """凑够就停：简称候选凑够 CANDIDATE_ROWS 行、相近名称凑够 500 个，就不再往下取名称（不然常见词
+    每次都要取满页数、再退回改前的整条查询，比改前还慢）。"""
+    session.add_all(
+        _entry(names_data["a"], f"星河科技{i:03d}有限公司", str(100 + i)) for i in range(700)
+    )
+    session.commit()
+    _set_batch(monkeypatch, 100)
+    monkeypatch.setattr(lookup_module, "CANDIDATE_ROWS", 150)
+    every = {
+        "candidates": len(list(lookup_module.candidate_names(session, "星河"))),
+        "similar": len(list(v1.names_containing(session, "星河科技"))),
+    }
+    taken: dict[str, list] = {"candidates": [], "similar": []}
+
+    def counted(original, pages):
+        def wrapper(session, part):
+            for page in original(session, part):
+                pages.append(page)
+                yield page
+
+        return wrapper
+
+    monkeypatch.setattr(
+        lookup_module,
+        "candidate_names",
+        counted(lookup_module.candidate_names, taken["candidates"]),
+    )
+    monkeypatch.setattr(v1, "names_containing", counted(v1.names_containing, taken["similar"]))
+    assert client.get("/api/v1/lists/lookup", params={"q": "星河"}).json()["candidates"]
+    query = "星河科技股份有限公司"
+    assert client.get("/api/v1/lists/lookup", params={"q": query}).json()["similar"]
+    for kind, pages in taken.items():
+        assert 0 < len(pages) < every[kind] and None not in pages, (kind, len(pages), every)
+
+
 class _Rows(list):
     def all(self):
         return list(self)
@@ -1012,6 +1054,24 @@ def test_takedown_during_a_lookup_shows_from_the_next_lookup(
     assert lookup("上海星河软件有限公司")["items"] == []
     assert get("上海星河").status_code == 422  # 没有公开的名称包含它了，和别的查不到的简称一样
     assert {"name": "星河科技有限公司", "lists": 1} in lookup("星河科技股份有限公司")["similar"]
+
+
+class _NoDatabase:
+    """被拒的请求拿到的会话：一碰就报错。"""
+
+    def __getattr__(self, name):
+        raise AssertionError(f"被拒的请求不该碰数据库（{name}）")
+
+
+def test_rejected_lookups_do_not_touch_the_database(client, monkeypatch):
+    """参数不对（422）和被限流（429）的查名单不借数据库连接：快照在限流之后才设，限流照旧替数据库
+    挡住刷接口的请求。"""
+    monkeypatch.setitem(app.dependency_overrides, get_session, _NoDatabase)
+    assert client.get("/api/v1/lists/lookup", params={"q": "星"}).status_code == 422
+    monkeypatch.setattr(v1, "_limit_lookup", _LIMIT_LOOKUP)
+    monkeypatch.setattr(v1, "_LOOKUP_INSTANCE", deque([v1._time.monotonic()] * 300))
+    response = client.get("/api/v1/lists/lookup", params={"q": "星河科技有限公司"})
+    assert response.status_code == 429
 
 
 def test_coverage_reads_one_snapshot_while_data_is_pushed(

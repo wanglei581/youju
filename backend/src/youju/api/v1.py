@@ -113,16 +113,15 @@ def _request_session(session: Annotated[Session, Depends(get_session)]) -> Sessi
 SessionDep = Annotated[Session, Depends(_request_session)]
 
 
-def _snapshot_session(session: Annotated[Session, Depends(get_session)]) -> Session:
+def _repeatable_read(session: Session) -> None:
     # 查名单一次请求要分好几步查（先找名称再按名称取条目、收录范围分几条统计）：整次请求在同一个
     # 一致性快照里读（可重复读），数据推送中途提交，前后几步也看到同一份数据。默认连接是读已提交，
     # 必须在第一次查询前设好；execution_options 随连接还回连接池恢复默认隔离，不影响别的接口。
     # 进程里的缓存（收录范围、名单看板、企业数）是各请求共用的，和以前一样按数据版本认，不归这个
-    # 快照管。
+    # 快照管。不写成依赖：依赖在限流和参数校验之前就跑，被拒的请求也要白借一次连接。
     if session.in_transaction():
         raise RuntimeError("一致性快照必须在首次数据库访问前建立")
     session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
-    return _request_session(session)
 
 
 _TZ = ZoneInfo("Asia/Shanghai")
@@ -1915,7 +1914,7 @@ def _documents_with_entries(session: Session) -> list[int]:
     """有名单条目的文件编号（条目表按文件编号的索引跳着读，不逐条读，几毫秒）。
 
     查名单的收录范围先取这几百个编号、再只在这些文件上判断公开口径（整次查名单在同一个快照里读，
-    见 _snapshot_session）：标题排除词有 200 多个，数据库有时会先把全部文件（线上约 2.6 万份）
+    见 _repeatable_read）：标题排除词有 200 多个，数据库有时会先把全部文件（线上约 2.6 万份）
     逐个比一遍再连条目，12/06 本机按线上规模实测一次要 1.3 秒；只在有条目的文件上比，结果一样，
     几十毫秒。"""
     return list(session.scalars(select(ListEntry.document_id).distinct()))
@@ -5117,7 +5116,7 @@ def _limit_lookup(request: Request) -> None:
 @router.get("/lists/lookup")
 def lookup_lists(
     request: Request,
-    session: Annotated[Session, Depends(_snapshot_session)],
+    session: Annotated[Session, Depends(get_session)],
     q: Annotated[
         str,
         Query(min_length=2, max_length=100, description="企业全称（也认统一社会信用代码）"),
@@ -5132,6 +5131,10 @@ def lookup_lists(
     输入像个人姓名的返回 422。coverage 是已收录的名单范围，查不到时据此说明。
     """
     _limit_lookup(request)
+    # 限流之后才碰数据库：被拒的请求（429，参数不对的 422 进不了函数体）不借连接。先设快照，再像
+    # 别的接口一样看规则列（SessionDep 做的事），这条查询也在快照里
+    _repeatable_read(session)
+    note_rules_complete(session)
     query = normalize_name(q)
     # 像个人姓名的输入（2–4 个汉字、不含机构用词，企业简称如"海尔"也在内）不做精确比对，
     # 只列名称包含它的企业和机构全称供选；一个候选也没有就照旧拒绝。
