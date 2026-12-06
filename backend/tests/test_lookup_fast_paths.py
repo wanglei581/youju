@@ -3,17 +3,19 @@
 - 收录份数（"已收录的 N 份"）：看板统计有缓存、只有企业数有缓存、都没有，三种情况都等于名单看板
   各类型份数之和；"读出了企业名称的归并组"和企业数的键是同一个集合。
 - 最早日期、没读出和没读全的份数：先取有条目、有解析记录的文件编号再判断，和改前的写法一样。
-- 名单看板的发文机关：只取发文机关，和改前读整份详情时挑同一份。
-- 简称候选、相近名称：先在名称索引里找、再按名称分批取，分批大小不影响结果；相近名称照旧只看
-  按名称排在前面的 500 个。
+- 名单看板的发文机关：只取发文机关，和改前读整份详情时挑同一份（正文一样长时也是）。
+- 简称候选、相近名称：先在名称索引里一页一页找（一次最多取 NAME_BATCH 个名称）、再按这一页的名称
+  取条目，每页大小不影响结果；相近名称照旧只看按名称排在前面的 500 个。
+- 整次查名单在同一个一致性快照里读：数据推送在几步之间提交，这一次照旧看到提交前的数据。
 """
 
+import copy
 from datetime import UTC, date, datetime
 from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, text, update
 
 from youju.api import v1
 from youju.api.app import app
@@ -354,9 +356,10 @@ def test_coverage_lists_is_the_board_scope_in_every_cache_state(
         assert _coverage(client)["lists"] == scope
     assert not v1._REPORT_CACHE and not v1._LIST_COUNTS
 
-    # 看板统计有缓存（同一个键）：直接加
+    # 看板统计有缓存（同一个键）：直接加（企业数的缓存清掉，只有看板这一份能答）
     _clear()
     _scope(client)
+    v1._LIST_COUNTS.clear()
     with monkeypatch.context() as patch:
         patch.setattr(v1, "_list_entry_counts", _not_here)
         patch.setattr(v1, "_named_list_groups", _not_here)
@@ -374,6 +377,38 @@ def test_coverage_lists_is_the_board_scope_in_every_cache_state(
     session.commit()
     v1._REPORT_CACHE.clear()
     assert _coverage(client)["lists"] == scope + 1 == _scope(client)
+
+
+def test_coverage_reads_each_cache_only_while_fresh(client, lists_data, session, monkeypatch):
+    """看板统计的缓存认同一个键、5 分钟内才用；企业数的缓存认同一个版本、1 小时内才用。把缓存里的
+    数改成认得出来的，看收录份数是不是照着它算。"""
+    ids = lists_data
+    _clear()
+    scope = _scope(client)
+    key = (30, None, "", "", NOW.date(), publication_revision(session, "lists"))
+    stamp, board = v1._REPORT_CACHE[key]
+    marked = copy.deepcopy(board)
+    for item in marked["stats"]["by_type"]:
+        item["lists"] = 0
+    marked["stats"]["by_type"][0]["lists"] = 1000
+    v1._REPORT_CACHE[key] = (stamp, marked)
+    v1._LIST_COUNTS.clear()
+    assert _coverage(client)["lists"] == 1000
+    v1._REPORT_CACHE[key] = (stamp - v1.REPORT_CACHE_TTL, marked)  # 过了 5 分钟
+    assert _coverage(client)["lists"] == scope
+
+    # 企业数的缓存（看板别的筛选算的）：缓存里去掉一组，收录份数跟着少一份
+    _clear()
+    _board(client, days=90)
+    assert key not in v1._REPORT_CACHE
+    version, stamp, counts = v1._LIST_COUNTS["all"]
+    fewer = {doc_id: n for doc_id, n in counts.items() if doc_id != ids["high"]}
+    v1._LIST_COUNTS["all"] = (version, stamp, fewer)
+    with monkeypatch.context() as patch:
+        patch.setattr(v1, "_named_list_groups", _not_here)
+        assert _coverage(client)["lists"] == scope - 1
+    v1._LIST_COUNTS["all"] = (version, stamp - v1.LIST_COUNTS_TTL, fewer)  # 过了 1 小时
+    assert _coverage(client)["lists"] == scope
 
 
 def test_coverage_with_changes_the_version_does_not_track(client, lists_data, session):
@@ -463,6 +498,48 @@ def test_board_issuer_is_from_the_same_detail_as_before(client, lists_data, sess
     # 详情没写发文机关、没有详情：用来源的机关名称
     assert records[ids["batch2"]]["issuer"] == "山东省科学技术厅"
     assert records[ids["special"]]["issuer"] == "山东省科学技术厅"
+
+
+def test_board_issuer_ties_pick_the_same_detail_as_before(client, lists_data, session):
+    """正文一样长时：主文件那份优先；几份副本一样长时，和改前读整份详情时挑同一份。"""
+    ids = lists_data
+    session.execute(
+        update(DocumentDetail)
+        .where(DocumentDetail.document_id == ids["high"])
+        .values(body_text="较长的正文" * 10)
+    )
+    session.commit()
+    _clear()
+    records = {int(item["id"]): item for item in _board(client)["recent"]["items"]}
+    assert records[ids["high"]]["issuer"] == "山东省工业和信息化厅"  # 主文件那份
+
+    high = session.get(Document, ids["high"])
+    extra = _doc(
+        session, session.get(Source, high.source_id), "high_dup2", high.title, date(2026, 9, 20)
+    )
+    session.add_all(
+        [
+            _merge(extra, ids["high"]),
+            DocumentDetail(
+                document_id=extra,
+                body_text="另一份正文" * 12,
+                issuer="山东省发展和改革委员会",
+                fetched_at=datetime.now(UTC),
+                status="ok",
+            ),
+        ]
+    )
+    session.execute(
+        update(DocumentDetail)
+        .where(DocumentDetail.document_id == ids["high_dup"])
+        .values(body_text="较长的正文" * 12)
+    )
+    session.commit()
+    _clear()
+    records = {int(item["id"]): item for item in _board(client)["recent"]["items"]}
+    chosen = v1._details(session, [ids["high"]])[ids["high"]]
+    assert chosen.document_id in (ids["high_dup"], extra)
+    assert records[ids["high"]]["issuer"] == normalize_issuer(chosen.issuer)
 
 
 def _old_candidates(session, value: str, *, limit: int = 20) -> list[str]:
@@ -609,7 +686,6 @@ QUERIES = (
 
 def _set_batch(monkeypatch, size: int) -> None:
     monkeypatch.setattr(lookup_module, "NAME_BATCH", size)
-    monkeypatch.setattr(v1, "NAME_BATCH", size)
 
 
 def _answers(client) -> list:
@@ -717,3 +793,150 @@ def test_similar_names_look_at_the_first_500_names_only(client, names_data, sess
     body = client.get("/api/v1/lists/lookup", params={"q": query}).json()
     assert body["similar"] == _old_similar(session, query, set())
     assert body["similar"][0] == {"name": "星河科技有限公司", "lists": 2}
+
+
+class _Rows(list):
+    def all(self):
+        return list(self)
+
+
+class _Watched:
+    """记下每条查询取回了几行、MySQL 有没有警告（优化器提示写错或不让用，都只给警告）。"""
+
+    def __init__(self, session):
+        self.session, self.rows, self.warnings = session, [], []
+
+    def _note(self, out):
+        self.rows.append(len(out))
+        self.warnings += self.session.execute(text("SHOW WARNINGS")).all()
+        return _Rows(out)
+
+    def scalars(self, stmt):
+        return self._note(list(self.session.scalars(stmt)))
+
+    def execute(self, stmt):
+        return self._note(self.session.execute(stmt).all())
+
+
+def test_names_come_in_pages(names_data, session, monkeypatch):
+    """包含某个词的名称一页一页取：一条查询最多取 NAME_BATCH 行，接着上一页往下取，合起来是全部
+    名称、顺序对；调用方不要了就不再查。"""
+    monkeypatch.setattr(lookup_module, "NAME_BATCH", 2)
+    every = sorted({n for n in session.scalars(select(ListEntry.normalized_name)) if "星河" in n})
+    assert len(every) > 20
+
+    watched = _Watched(session)
+    pages = list(lookup_module.names_containing(watched, "星河"))
+    assert [name for page in pages for name in page] == every
+    assert max(watched.rows) == 2 and not watched.warnings
+
+    watched = _Watched(session)
+    pages = list(lookup_module.candidate_names(watched, "星河"))
+    expected = sorted(every, key=lambda n: (not n.startswith("星河"), len(n), n))
+    assert [name for page in pages for name in page] == expected
+    assert max(watched.rows) == 2 and not watched.warnings  # 排序提示没写错
+
+    watched = _Watched(session)
+    next(lookup_module.candidate_names(watched, "星河"))
+    assert watched.rows == [2]
+
+
+def test_api_account_can_use_the_sort_hint(restricted_api_factory, names_data, session):
+    """线上接口的数据库账号（按部署文件授权）用得上排序提示：MySQL 不给警告。"""
+    with restricted_api_factory() as limited, limited() as api:
+        watched = _Watched(api)
+        assert lookup_module.lookup_name_candidates(watched, "河科") == (
+            lookup_module.lookup_name_candidates(session, "河科")
+        )
+    assert watched.rows and not watched.warnings
+
+
+def _push_midway(session_factory, change):
+    """包一层：取出一页名称之后、按名称取条目之前，别的连接提交一次改动（只提交一次）。"""
+    done = []
+
+    def wrap(original):
+        def pages(session, part):
+            for page in original(session, part):
+                if not done:
+                    with session_factory() as other:
+                        change(other)
+                        other.commit()
+                    done.append(True)
+                yield page
+
+        return pages
+
+    return wrap
+
+
+def test_lookup_reads_one_snapshot_while_data_is_pushed(
+    client, names_data, session, session_factory, monkeypatch
+):
+    """数据推送在找出名称和按名称取条目之间提交：这一次照旧是提交前的结果，下一次才是新的。"""
+
+    def candidates():
+        return client.get("/api/v1/lists/lookup", params={"q": "星河"}).json()["candidates"]
+
+    def similar():
+        query = "星河科技股份有限公司"
+        return client.get("/api/v1/lists/lookup", params={"q": query}).json()["similar"]
+
+    before = candidates()
+    assert "星河电子有限公司" in before
+    wrap = _push_midway(
+        session_factory,
+        lambda other: other.execute(
+            ListEntry.__table__.delete().where(ListEntry.normalized_name == "星河电子有限公司")
+        ),
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(lookup_module, "candidate_names", wrap(lookup_module.candidate_names))
+        assert candidates() == before
+    assert candidates() == [name for name in before if name != "星河电子有限公司"]
+
+    before = similar()
+    assert {"name": "星河科技(北京)有限公司", "lists": 1} in before
+    wrap = _push_midway(
+        session_factory,
+        lambda other: other.execute(
+            ListEntry.__table__.delete().where(
+                ListEntry.normalized_name == "星河科技(北京)有限公司"
+            )
+        ),
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(v1, "names_containing", wrap(v1.names_containing))
+        assert similar() == before
+    assert similar() == [item for item in before if item["name"] != "星河科技(北京)有限公司"]
+    # 快照只管查名单这一次：连接还回去以后照旧是读已提交
+    with session_factory() as other:
+        assert other.scalar(text("SELECT @@transaction_isolation")) == "READ-COMMITTED"
+
+
+def test_coverage_reads_one_snapshot_while_data_is_pushed(
+    client, lists_data, session_factory, monkeypatch
+):
+    """收录范围分几条统计：数据推送在中间提交（一份名单重新解析，条目先删后加），这一次的几个数
+    照旧是提交前的，下一次才是新的。"""
+    ids = lists_data
+    _clear()
+    before = _coverage(client)
+    original = v1._documents_with_entries
+
+    def pushed_midway(session):
+        listed = original(session)
+        with session_factory() as other:
+            other.execute(
+                ListEntry.__table__.delete().where(ListEntry.document_id == ids["override_list"])
+            )
+            other.commit()
+        return listed
+
+    with monkeypatch.context() as patch:
+        patch.setattr(v1, "_documents_with_entries", pushed_midway)
+        _clear()
+        assert _coverage(client) == before
+    _clear()
+    after = _coverage(client)
+    assert after["lists"] == before["lists"] - 1

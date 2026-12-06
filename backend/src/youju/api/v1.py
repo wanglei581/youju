@@ -64,7 +64,6 @@ from youju.issuer import normalize_issuer
 from youju.lists import body as list_body
 from youju.lists import evidence as list_evidence
 from youju.lists.lookup import (
-    NAME_BATCH,
     ListLookupResult,
     list_title_allowed,
     lookup_list_matches,
@@ -112,6 +111,17 @@ def _request_session(session: Annotated[Session, Depends(get_session)]) -> Sessi
 
 
 SessionDep = Annotated[Session, Depends(_request_session)]
+
+
+def _snapshot_session(session: Annotated[Session, Depends(get_session)]) -> Session:
+    # 查名单一次请求要分好几步查（先找名称再按名称取条目、收录范围分几条统计）：整次请求在同一个
+    # 一致性快照里读（可重复读），数据推送中途提交，前后几步也看到同一份数据。默认连接是读已提交，
+    # 必须在第一次查询前设好；execution_options 随连接还回连接池恢复默认隔离，不影响别的接口。
+    if session.in_transaction():
+        raise RuntimeError("一致性快照必须在首次数据库访问前建立")
+    session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+    return _request_session(session)
+
 
 _TZ = ZoneInfo("Asia/Shanghai")
 _WEEK = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
@@ -5102,7 +5112,7 @@ def _limit_lookup(request: Request) -> None:
 @router.get("/lists/lookup")
 def lookup_lists(
     request: Request,
-    session: SessionDep,
+    session: Annotated[Session, Depends(_snapshot_session)],
     q: Annotated[
         str,
         Query(min_length=2, max_length=100, description="企业全称（也认统一社会信用代码）"),
@@ -5154,15 +5164,15 @@ def lookup_lists(
     similar: list[dict] = []
     key = candidate_key(query)
     if not person and len(query) >= 4 and not query.isascii() and len(key) >= 2:
-        # 先只在名称索引里找出包含前 4 个字的名称（names_containing），再按名称分批精确取条目：
-        # 以前两头带通配符的 LIKE 连着文件表把整张条目表扫一遍，每次查名单都要 1 秒以上。
-        # 取的是按名称排好的前 500 个，和原来的写法一样：原来没写 ORDER BY，但 MySQL 8.0 对带
-        # COUNT(DISTINCT) 的分组从不用临时表，总是先按名称排好（走名称索引或先排序）再分组，输出
-        # 就是名称顺序（12/06 本机实测：不让走名称索引、再加 SQL_SMALL_RESULT 要它用临时表也一样；
-        # 不带 DISTINCT 的才改用临时表、输出不按名称）
-        found = names_containing(session, key[:4])
+        # 先只在名称索引里按名称顺序一页一页找出包含前 4 个字的名称（names_containing），再按这一页
+        # 的名称精确取条目，凑够 500 个就停：以前两头带通配符的 LIKE 连着文件表把整张条目表扫一遍，
+        # 每次查名单都要 1 秒以上。
+        # 取按名称排在前面的 500 个。原来的写法没写 ORDER BY，MySQL 文档也不保证分组后的顺序；实际上
+        # MySQL 8.0 对带 COUNT(DISTINCT) 的分组从不用临时表，总是先按名称排好再分组，输出就是名称
+        # 顺序（12/06 本机实测：不让走名称索引、再加 SQL_SMALL_RESULT 要它用临时表也一样；不带
+        # DISTINCT 的才改用临时表、输出不按名称）。这里把这个顺序明确写出来。
         names = []
-        for start in range(0, len(found), NAME_BATCH):
+        for page in names_containing(session, key[:4]):
             names += session.execute(
                 select(
                     ListEntry.normalized_name,
@@ -5174,7 +5184,7 @@ def lookup_lists(
                 .where(
                     Source.rights_level == 1,
                     available_condition(),
-                    ListEntry.normalized_name.in_(found[start : start + NAME_BATCH]),
+                    ListEntry.normalized_name.in_(page),
                     ListEntry.normalized_name.like(f"%{_escape_like(key[:4])}%", escape="\\"),
                     ListEntry.normalized_name != query,
                 )
