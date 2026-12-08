@@ -7,7 +7,7 @@
 #   3. 密钥另用 set-secret.sh YOUJU_AI_API_KEY 录；都录完 docker compose up -d worker 生效（在同一个目录）。
 # 粘贴的内容就是 AI 这几项在本机的全部：服务器没填的，本机也去掉（用程序默认的，和服务器一样）。
 # 开关（服务器上没有，show ai 不打）：只收 0 或 1，写在命令后面或粘贴里都行，给了才改、没给的原样留着；
-# 只改开关、不粘贴：bash set-config.sh --only YOUJU_DEADLINE_AUTO_VERIFY=0。
+# 只改开关、不粘贴：bash set-config.sh --only YOUJU_DEADLINE_AUTO_VERIFY=0（几个开关可以一起给）。
 # 只认下面几项；有一项不认识、格式不对，没粘到 #END 那行，或者 AI 配置的行数和 #END 后面的项数对不上
 # （可能没复制全），整批都不写。
 # 输入不显示、AI 这几项只回名称和长度：万一粘进来的是密钥，也不会打到屏幕上或进命令行参数。
@@ -15,8 +15,16 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 NAMES="YOUJU_AI_BASE_URL YOUJU_AI_MODEL YOUJU_AI_BACKGROUND_MODEL YOUJU_AI_REQUEST_EXTRA"
-# 本机自己的开关：YOUJU_DEADLINE_AUTO_VERIFY 截止日期自动核对（D-135），没配当 0
-SWITCHES="YOUJU_DEADLINE_AUTO_VERIFY"
+# 本机自己的开关，没配都当 0：YOUJU_DEADLINE_AUTO_VERIFY 截止日期自动核对（D-135）；
+# YOUJU_REPOST_AUTO_MERGE 转发组自动合并（D-129 ②：开了还要 100 组抽查过门，程序才真合并）
+SWITCHES="YOUJU_DEADLINE_AUTO_VERIFY YOUJU_REPOST_AUTO_MERGE"
+# 开关的中文名（写完回显用）
+switch_label() {
+  case "$1" in
+    YOUJU_DEADLINE_AUTO_VERIFY) echo "截止日期自动核对" ;;
+    YOUJU_REPOST_AUTO_MERGE) echo "转发组自动合并" ;;
+  esac
+}
 # 粘贴时提示后面没有换行：出错先换一行再说
 die() {
   [ "${in_paste:-0}" -eq 0 ] || echo >&2
@@ -54,7 +62,7 @@ value_ok() {
       ;;
     YOUJU_AI_MODEL | YOUJU_AI_BACKGROUND_MODEL) [[ "$value" =~ ^[A-Za-z0-9._:/-]{1,100}$ ]] ;;
     YOUJU_AI_REQUEST_EXTRA) [ "${#value}" -le 2000 ] && json_object "$value" ;;
-    YOUJU_DEADLINE_AUTO_VERIFY) [[ "$value" == 0 || "$value" == 1 ]] ;;
+    YOUJU_DEADLINE_AUTO_VERIFY | YOUJU_REPOST_AUTO_MERGE) [[ "$value" == 0 || "$value" == 1 ]] ;;
     *) return 1 ;;
   esac
 }
@@ -93,7 +101,7 @@ for arg in "$@"; do
   name=${arg%%=*}
   # 不认识的参数不打出来：万一敲进来的是密钥
   [[ "$arg" == *=* && " $SWITCHES " == *" $name "* ]] \
-    || die "参数不认识（只认 --only 和 ${SWITCHES}=0 或 1），什么都没写"
+    || die "参数不认识（只认 --only 和 ${SWITCHES// /、} 这几个开关=0 或 1），什么都没写"
   value_ok "$name" "${arg#*=}" || die "${name} 只能是 0 或 1，什么都没写"
   args+=("$arg")
 done
@@ -214,9 +222,9 @@ for key in $SWITCHES; do
   i=$(pos "$key")
   [ "$i" -ge 0 ] || continue
   if [ "${wvalues[$i]}" = 1 ]; then
-    echo "已写入 ${key}=1（截止日期自动核对：开）"
+    echo "已写入 ${key}=1（$(switch_label "$key")：开）"
   else
-    echo "已写入 ${key}=0（截止日期自动核对：关）"
+    echo "已写入 ${key}=0（$(switch_label "$key")：关）"
   fi
 done
 echo "运行 docker compose up -d worker 生效"
