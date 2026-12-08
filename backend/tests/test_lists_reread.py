@@ -651,12 +651,19 @@ def test_second_pass_generic_category_names() -> None:
         ["3", "示例丙材料有限公司", "金融机构"],
     ]
     assert _names(no_header) == []
-    # 有信用代码的照收（"某某合伙企业"）；没有信用代码的短名称以"企业"结尾的不收（agy 审阅 12/08
-    # 第九轮；线上读不出的名单里读出的名称没有以"企业""机构"结尾的）
+    # 8 个字以内、以"企业""机构"结尾的不收，有信用代码的也不收：类别一列（"申报主体"写着"民营企业"）
+    # 被认成名称列时，同一行的信用代码是那一行企业的，会带着它记成上榜（合规审阅 12/08 第十轮；agy
+    # 第九轮提过收有代码的"某某合伙企业"——合伙企业的名称后面都带"（有限合伙）"这类说明，不会这么短；
+    # 线上读不出的名单里读出的名称也没有以"企业""机构"结尾的）
     partnership = [["序号", "承担单位", "统一社会信用代码"], ["1", "示例某某合伙企业", ""]]
     assert _names(partnership) == []
     partnership[1][2] = "91330ABCDEFGHJKLMD"
-    assert _names(partnership) == ["示例某某合伙企业"]
+    assert _names(partnership) == []
+    category = [
+        ["序号", "申报主体", "承担单位", "统一社会信用代码"],
+        ["1", "民营企业", "示例甲科技有限公司", "91330ABCDEFGHJKLMD"],
+    ]
+    assert _names(category) == []
     # 泛称只认 8 个字以内的，更长的以"企业""机构"结尾的照收（独立审阅 12/08 第八轮补的例子）
     for name in ("示例市某某质量检验检测机构", "示例市某某贸易合伙企业"):
         assert _names([["序号", "承担单位"], ["1", name]]) == [name]
@@ -796,6 +803,55 @@ def test_second_pass_other_tables_header_words() -> None:
         assert _names(rows) == ["示例甲科技有限公司"], word
 
 
+def test_second_pass_header_word_length_and_endings() -> None:
+    """表头字去掉末尾的"名单"以后 8 个字以内、以"单位""企业""机构""名称""高校""院校"结尾：任务表
+    末列写"协同配合单位名单""合作院校""示例市合作企业"的，后面先不读，不把那一列记成上榜（正确性
+    审阅 12/08 第十轮）；更长的不算（数据行的名称格是机构全称）。"""
+    for word in ("合作的高校", "项目合作企业", "示例市合作企业", "合作院校", "协同配合单位名单"):
+        rows = [
+            ["序号", "所在地", "申报主体"],
+            ["1", "示例市", "示例甲科技有限公司"],
+            ["任务", "牵头单位", word],
+            ["示例任务", "示例市某某局", "示例丙科技有限公司"],
+        ]
+        assert _names(rows) == ["示例甲科技有限公司"]
+    assert parser._header_word("示例主要合作企业") and parser._header_word("示例主要合作企业名单")
+    assert not parser._header_word("示例市主要合作企业")
+
+
+def test_second_pass_expert_list_after_the_list() -> None:
+    """名单后面接着"专家|单位"的专家名单：后面先不读，不把专家的单位记成上榜（正确性审阅 12/08
+    第十轮）。"""
+    rows = [
+        ["序号", "牵头单位"],
+        ["1", "示例甲科技有限公司"],
+        ["2", "示例乙科技有限公司"],
+        ["专家", "单位"],
+        ["示例人员", "示例丙大学"],
+    ]
+    assert _names(rows) == ["示例甲科技有限公司", "示例乙科技有限公司"]
+
+
+def test_second_pass_web_header_spanning_two_rows() -> None:
+    """网页表头"序号""承担单位"跨两行、"联系人"下面分"姓名""电话"：读网页表格不展开合并的格，第二行
+    往前挪成"姓名|电话"、名称列上有字。格数比下面的数据行少，是表头的第二行，不让整表不读（正确性
+    审阅 12/08 第十轮）；格数一样的照旧当别的表的表头。"""
+    page = (
+        '<table><tr><td rowspan="2">序号</td><td rowspan="2">承担单位</td>'
+        '<td colspan="2">联系人</td></tr><tr><td>姓名</td><td>电话</td></tr>'
+        "<tr><td>1</td><td>示例甲科技有限公司</td><td>示例人员</td><td>示例号码</td></tr>"
+        "<tr><td>2</td><td>示例乙科技有限公司</td><td>示例人员</td><td>示例号码</td></tr></table>"
+    )
+    assert [e.name for e in parser.parse_html_tables(page)] == [
+        "示例甲科技有限公司",
+        "示例乙科技有限公司",
+    ]
+    assert _names([["承担单位", "类别"], ["姓名", "职称"], ["示例甲科技有限公司", "企业"]]) == []
+    # 数据行末尾的空格子不算格数：紧跟着别的表的表头"姓名|所在单位"照旧停，不把人的单位记成上榜
+    rows = [["序号", "承担单位", "类别"], ["姓名", "所在单位"], ["示例人员", "示例丙大学", "", ""]]
+    assert _names(rows) == []
+
+
 def test_second_pass_person_columns_under_the_header() -> None:
     """两行的表头，第二行是"项目负责人""联系人"下面分的"姓名""职称""电话"（紧跟在表头下面、名称
     列上空着）：不是别的表的表头，照旧读（两位独立审阅 12/08 第八轮）。不紧跟在表头下面的、名称列
@@ -867,6 +923,161 @@ def test_second_pass_stop_keeps_the_sequence_column() -> None:
         ["4", "示例项目", "示例甲科技有限公司"],
     ]
     assert _names(rows) == []
+
+
+def test_second_pass_merged_section_rows() -> None:
+    """合并成一格的分节行（Word 里读出来每格都是"参赛企业"）和"一、参赛企业"一样不当表头：表头的
+    信用代码、序号列照旧用，后面接着读；没有序号列的、在表格开头的也一样（agy 审阅 12/08 第十
+    轮）。"""
+    code = "91330ABCDEFGHJKLMD"
+    assert _fields(
+        [
+            ["序号", "承担单位", "统一社会信用代码"],
+            ["1", "示例甲科技有限公司", ""],
+            ["参赛企业", "参赛企业", "参赛企业"],
+            ["2", "示例乙经营部", code],
+        ]
+    ) == [("示例甲科技有限公司", None, "1", None), ("示例乙经营部", code, "2", None)]
+    assert _fields(
+        [
+            ["承担单位", "统一社会信用代码"],
+            ["示例甲经营部", code],
+            ["参赛企业", "参赛企业"],
+            ["示例乙经营部", code],
+        ]
+    ) == [("示例甲经营部", code, None, None), ("示例乙经营部", code, None, None)]
+    assert _fields(
+        [["承担单位", "统一社会信用代码"], ["参赛企业", "参赛企业"], ["示例乙经营部", code]]
+    ) == [("示例乙经营部", code, None, None)]
+
+
+def test_second_pass_section_row_marks_and_counts() -> None:
+    """分节行名称格以外可以是编号（"第一批""3."）或家数（"共2家""（3家）"），照旧按原来的列读；
+    编号、家数要占满一格（"2026年度示例项目"不是）。名称列换了的新表头（"二、||参赛单位"，下面在
+    它的名称列上是企业）不是分节行，按它读（两位独立审阅 12/08 第十轮补的例子）。"""
+    code = "91330ABCDEFGHJKLMD"
+    for mark, other in (
+        ("第一批", ""),
+        ("3.", ""),
+        ("", "共2家"),
+        ("（3家）", ""),
+        ("合计：12家", ""),
+    ):
+        rows = [
+            ["序号", "承担单位", "统一社会信用代码"],
+            ["1", "示例甲经营部", code],
+            [mark, "参赛企业", other],
+            ["2", "示例乙经营部", code],
+        ]
+        assert _fields(rows) == [
+            ("示例甲经营部", code, "1", None),
+            ("示例乙经营部", code, "2", None),
+        ]
+    assert not parser._section_row(["2026年度示例项目", "参赛企业", ""], 1)
+    assert not parser._section_row(["一等奖", "参赛企业", ""], 1)
+    assert not parser._section_row(["3家以上", "参赛企业", ""], 1)
+    assert _fields(
+        [
+            ["序号", "承担单位", "类别"],
+            ["1", "示例甲科技有限公司", "重点"],
+            ["二、", "", "参赛单位"],
+            ["1", "示例项目", "示例乙科技有限公司"],
+        ]
+    ) == [("示例甲科技有限公司", None, "1", None), ("示例乙科技有限公司", None, None, None)]
+
+
+def test_second_pass_two_row_header_columns() -> None:
+    """两行的表头：第二行没写的信用代码列用第一行的再看下面几行，靠信用代码才算机构的"……经营部"
+    也认得出，整张表照读；第一行那一格就是第二行的名称列（"单位及所在地"）的不用，名称不会记成
+    地区（agy 审阅 12/08 第十轮）。"""
+    code = "91330ABCDEFGHJKLMD"
+    assert _fields(
+        [
+            ["序号", "", "社会信用代码"],
+            ["", "承担单位", ""],
+            ["1", "示例甲经营部", code],
+            ["2", "示例乙经营部", code],
+            ["3", "示例丙经营部", code],
+            ["4", "示例丁科技有限公司", ""],
+        ]
+    ) == [
+        ("示例甲经营部", code, "1", None),
+        ("示例乙经营部", code, "2", None),
+        ("示例丙经营部", code, "3", None),
+        ("示例丁科技有限公司", None, "4", None),
+    ]
+    assert _fields(
+        [
+            ["序号", "单位及所在地", "统一社会信用代码"],
+            ["", "承担单位", ""],
+            ["1", "示例连锁超市", code],
+        ]
+    ) == [("示例连锁超市", code, "1", None)]
+    # 第二行自己写了的列用它的，没写的才用第一行的（合规审阅 12/08 第十轮补的例子）
+    assert _fields(
+        [
+            ["序号", "所在地", "项目"],
+            ["", "承担单位", "所在地"],
+            ["1", "示例甲科技有限公司", "示例市"],
+            ["2", "示例乙有限公司", "示例县"],
+        ]
+    ) == [("示例甲科技有限公司", None, "1", "示例市"), ("示例乙有限公司", None, "2", "示例县")]
+    assert _fields(
+        [
+            ["序号", "统一社会信用代码", "项目"],
+            ["", "", "承担单位"],
+            ["1", code, "示例甲经营部"],
+            ["2", "", "示例乙科技有限公司"],
+        ]
+    ) == [("示例甲经营部", code, "1", None), ("示例乙科技有限公司", None, "2", None)]
+
+
+def test_second_pass_first_row_columns_only_right_below() -> None:
+    """只有紧跟在让后面先不读的那行下面的才是两行表头的第二行、用第一行的列：隔了几行的像表头的行
+    看下面几行时不用第一行的信用代码列（靠信用代码才算机构的认不出就不当表头）；读的时候停下的那行
+    没记各列，下面只剩一格的行也不当第二行（两位审阅 12/08 第十轮补的例子：宁可少读）。"""
+    code = "91330ABCDEFGHJKLMD"
+    rows = [
+        ["序号", "姓名", "统一社会信用代码"],
+        ["1", "示例人员", code],
+        ["类别", "承担单位", ""],
+        ["甲类", "示例甲经营部", code],
+        ["乙类", "示例乙经营部", code],
+        ["丙类", "示例丙经营部", code],
+        ["丁类", "示例丁科技有限公司", ""],
+    ]
+    assert _names(rows) == []
+    rows = [
+        ["承担单位", "类别", "备注"],
+        ["合计", "建设单位", ""],
+        ["", "", "参赛单位"],
+        ["示例项目", "待定", "示例乙科技有限公司"],
+        ["示例项目", "待定", "示例丙大学"],
+    ]
+    assert _names(rows) == []
+
+
+def test_second_pass_name_words_in_notes() -> None:
+    """以"姓名"结尾的只认 8 个字以内、中间没有标点的短格（"项目联系人员姓名"）：备注"注：负责人
+    姓名。"、长一点的句子不是别的表的表头，后面照读（agy 审阅 12/08 第十轮）。"""
+    for note in ("注：负责人姓名。", "核对项目负责人姓名"):
+        assert _names(
+            [
+                ["承担单位", "类别"],
+                ["示例甲科技有限公司", "企业"],
+                [note, ""],
+                ["示例乙科技有限公司", "企业"],
+            ]
+        ) == ["示例甲科技有限公司", "示例乙科技有限公司"]
+    assert _names(
+        [
+            ["承担单位", "类别"],
+            ["示例甲科技有限公司", "企业"],
+            ["项目联系人员姓名", "备注"],
+            ["示例人员", "教授"],
+            ["示例乙科技有限公司", "企业"],
+        ]
+    ) == ["示例甲科技有限公司"]
 
 
 def test_header_marks_are_stripped_from_the_end() -> None:
@@ -1777,22 +1988,34 @@ def test_throttled_attachment_pauses_the_site(session, http_429) -> None:
 
 
 @pytest.mark.parametrize("http_429", [False, True])
-def test_repeated_throttle_does_not_pause_the_site(session, http_429) -> None:
-    """上一次就被"访问过于频繁"挡回（或回 429）的网址又被挡回：多半是它自己的问题，不停这个网站，
-    同一网站后面的附件这一轮照常下——不然每一轮都先试它、一挡回就停站，后面的一直读不到（独立审阅
-    12/08 第八轮）。没被挡过的网址被挡回照样停。"""
+def test_throttled_before_is_tried_last(session, http_429) -> None:
+    """上一次被"访问过于频繁"挡回（或回 429）的网址：这一轮放到最后再试，同一网站上没被挡过的先读——
+    不会每一轮都先试它、一挡回就停站，让这个网站后面的一直读不到（独立审阅 12/08 第八轮）。再被挡回
+    照样停这个网站：网站一直嫌快时每轮只被挡回一次，不会越试越多（agy 审阅 12/08 第十轮）。几个都被
+    挡过的，上次试得早的先试，轮流来；附件题录里重复列了的只试一次。"""
     page = "https://www.example.gov.cn/art/2026/11/2/art_5.html"
-    stuck = "https://kjt.example.gov.cn/files/2026-s1.xlsx"
-    fresh = "https://kjt.example.gov.cn/files/2026-s2.xlsx"
-    later = "https://kjt.example.gov.cn/files/2026-s3.xlsx"
-    after = "https://kjt.example.gov.cn/files/2026-s4.xlsx"
-    _notice(
+    newer = "https://kjt.example.gov.cn/files/2026-s1.xlsx"
+    older = "https://kjt.example.gov.cn/files/2026-s2.xlsx"
+    fresh = "https://kjt.example.gov.cn/files/2026-s3.xlsx"
+    document = _notice(
         session,
         page,
-        stuck,
+        newer,
         attachment_record=("failed", THROTTLED_REASON),
-        more=(fresh, later, after),
+        more=(older, fresh, newer),
     )
+    session.add(
+        ListParse(
+            document_id=document.id,
+            source_url=older,
+            source_kind="attachment",
+            status="failed",
+            failure_reason=THROTTLED_REASON,
+            entry_count=0,
+            attempted_at=datetime.now(UTC) - timedelta(days=5),
+        )
+    )
+    session.commit()
 
     def throttled(url: str) -> FetchResult:
         if http_429:
@@ -1802,20 +2025,92 @@ def test_repeated_throttle_does_not_pause_the_site(session, http_429) -> None:
     fake = FakeFetcher(
         {
             page: FetchResult(page, "ok", final_url=page, text="<p>名单见附件</p>"),
-            stuck: throttled(stuck),
+            newer: throttled(newer),
+            older: throttled(older),
             fresh: _ok(fresh, _PROJECTS),
-            later: throttled(later),
-            after: _ok(after, _PROJECTS),
         }
     )
 
     report = parse_lists(session, fetcher=fake)
-    assert fake.calls == [page, stuck, fresh, later]
-    assert (report.attachments_fetched, report.attachments_deferred) == (3, 1)
+    assert fake.calls == [page, fresh, older]
+    assert (report.attachments_fetched, report.attachments_deferred) == (2, 1)
     records = {record.source_url: record for record in session.query(ListParse)}
-    assert set(records) == {page, stuck, fresh, later}
-    assert records[stuck].failure_reason == records[later].failure_reason == THROTTLED_REASON
     assert records[fresh].status == "ok"
+    assert records[older].failure_reason == records[newer].failure_reason == THROTTLED_REASON
+
+    # 下一轮（过了 6 小时）：这一轮没轮到的先试（上次试得早），读成了；接着试另一个
+    records[older].attempted_at = datetime.now(UTC) - timedelta(hours=7)
+    session.commit()
+    fake.responses[newer] = _ok(newer, _PROJECTS)
+    report = parse_lists(session, fetcher=fake)
+    assert fake.calls[3:] == [newer, older]
+    assert (report.attachments_fetched, report.attachments_deferred) == (2, 0)
+    assert session.query(ListParse).filter_by(source_url=newer).one().status == "ok"
+
+
+def test_throttled_file_and_cut_pdf_are_tried_last(session) -> None:
+    """网址直接是文件的通知也一样：上一次被挡回的放到最后；以前被截断、还没重读成的 PDF 也放到最后
+    （被挡回时原来的状态和原因照旧，认不出是被挡回的；agy 审阅 12/08 第十轮）。"""
+    stuck = "https://kjt.example.gov.cn/files/2026-t1.xlsx"
+    cut = "https://kjt.example.gov.cn/files/2026-t2.pdf"
+    fresh = "https://kjt.example.gov.cn/files/2026-t3.xlsx"
+    _direct_list(session, stuck, date(2026, 11, 2), "failed", THROTTLED_REASON)
+    cut_document = _direct_list(
+        session, cut, date(2026, 11, 2), "ok", "PDF 共1500页，仅解析前500页"
+    )
+    _direct_list(session, fresh, date(2026, 11, 2))
+    throttled = {
+        url: FetchResult(url, "ok", final_url=url, text="访问过于频繁，请稍后再试")
+        for url in (stuck, cut)
+    }
+    fake = FakeFetcher({**throttled, fresh: _ok(fresh, _PROJECTS)})
+
+    report = parse_lists(session, fetcher=fake)
+    assert fake.calls == [fresh, stuck]
+    assert (report.attachments_fetched, report.attachments_deferred) == (2, 1)
+
+    report = parse_lists(session, fetcher=fake)
+    assert fake.calls == [fresh, stuck, cut]
+    assert (report.attachments_fetched, report.attachments_deferred) == (1, 0)
+    record = session.query(ListParse).filter_by(document_id=cut_document.id).one()
+    assert (record.status, record.failure_reason) == ("ok", "PDF 共1500页，仅解析前500页")
+    # 6 小时内不再试
+    parse_lists(session, fetcher=fake)
+    assert fake.calls == [fresh, stuck, cut]
+
+
+def test_throttled_detail_page_is_tried_last(session) -> None:
+    """详情页上一次被挡回的也放到最后，同一网站上的附件先读；详情页不算下载名额（agy 审阅 12/08
+    第十轮）。"""
+    page = "https://kjt.example.gov.cn/art/2026/11/2/art_7.html"
+    attachment = "https://kjt.example.gov.cn/files/2026-t4.xlsx"
+    _notice(session, page, attachment, page_record=("failed", THROTTLED_REASON))
+    fake = FakeFetcher(
+        {
+            page: FetchResult(page, "ok", final_url=page, text="访问过于频繁，请稍后再试"),
+            attachment: _ok(attachment, _PROJECTS),
+        }
+    )
+
+    report = parse_lists(session, fetcher=fake)
+    assert fake.calls == [attachment, page]
+    assert (report.attachments_fetched, report.attachments_deferred) == (1, 0)
+
+
+def test_tried_last_counts_toward_the_attachment_limit(session) -> None:
+    """放到最后再试的文件也占下载名额：名额用完的留到下一轮，算在"待下次"里。"""
+    stuck = "https://kjt.example.gov.cn/files/2026-t5.xlsx"
+    fresh = "https://kjt.example.gov.cn/files/2026-t6.xlsx"
+    _direct_list(session, stuck, date(2026, 11, 2), "failed", THROTTLED_REASON)
+    _direct_list(session, fresh, date(2026, 11, 2))
+    fake = FakeFetcher({stuck: _ok(stuck, _PROJECTS), fresh: _ok(fresh, _PROJECTS)})
+
+    report = parse_lists(session, fetcher=fake, attachment_limit=1)
+    assert fake.calls == [fresh]
+    assert (report.attachments_fetched, report.attachments_deferred) == (1, 1)
+    report = parse_lists(session, fetcher=fake, attachment_limit=1)
+    assert fake.calls == [fresh, stuck]
+    assert (report.attachments_fetched, report.attachments_deferred) == (1, 0)
 
 
 @pytest.mark.parametrize("status", [404, 503])

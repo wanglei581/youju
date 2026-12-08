@@ -71,7 +71,7 @@ _PROTECTED = re.compile(r"验证码|人机验证|安全验证|访问过于频繁
 # （_NOT_THROTTLE）；长网页里带这几个字的和以前一样按防护页记。这些字和以前一样看前 1000 字；很短
 # 的回复在 1000 字以后才有的，先照常读，一条也没读出再按整段算（见 _blocked：main 读得出的照旧读出；
 # 读的时候出错的照旧记出错，只有被限流的改记限流）。回 HTTP 429 的也记这句、这一轮不再向这个网站
-# 下载。同一个网址上一次就是这样被挡回的，再被挡回不停这个网站（见 _throttle）
+# 下载。上一次被挡回的下一轮放到最后再试（_retry_last）
 _THROTTLED = re.compile(r"访问过于频繁")
 _NOT_THROTTLE = re.compile(r"验证码|人机验证|安全验证|异常访问")
 _THROTTLE_MAX_CHARS = 2000
@@ -201,6 +201,15 @@ def _cut_below_limit(record: ListParse) -> bool:
     )
 
 
+def _retry_last(record: ListParse | None) -> bool:
+    """这一轮放到最后再试的（见 parse_lists）：上一次被"访问过于频繁"挡回、或回了 HTTP 429 的
+    （THROTTLED_REASON），和以前被截断、还没重读成的 PDF（_cut_below_limit：被挡回时原因照旧，认不出
+    是被挡回的）。"""
+    return record is not None and (
+        record.failure_reason == THROTTLED_REASON or _cut_below_limit(record)
+    )
+
+
 def _extension(url: str) -> str:
     name = urlsplit(url).path.rsplit("/", 1)[-1]
     return name.rsplit(".", 1)[-1].lower() if "." in name else ""
@@ -263,27 +272,6 @@ def _pause(paused: set[str] | None, urls: tuple[str, ...], why: str) -> None:
     if hosts:
         paused.update(hosts)
         log.warning("名单：%s 回了%s，这一轮不再向它下载", "、".join(sorted(hosts)), why)
-
-
-def _throttle(
-    session: Session,
-    doc: Document,
-    url: str,
-    response: FetchResult,
-    paused: set[str] | None,
-    why: str,
-) -> None:
-    """被"访问过于频繁"挡回、或回了 HTTP 429：这一轮不再向这个网站下载（_pause）。这个网址上一次
-    就是这样被挡回的（记录的原因是 THROTTLED_REASON）不停：多半是它自己的问题（别的网址正常），
-    停了的话每一轮都先试它、一挡回就停站，这个网站后面的文件一直读不到（独立审阅 12/08 第八轮）。
-    网站真嫌太快的，这一轮下一个没被挡过的网址被挡回时照样停。"""
-    record = session.scalar(
-        select(ListParse).where(ListParse.document_id == doc.id, ListParse.source_url == url)
-    )
-    if record is not None and record.failure_reason == THROTTLED_REASON:
-        log.warning("名单：%s 又回了%s（上一次也是），只算这个网址的，不停这个网站", url[:120], why)
-        return
-    _pause(paused, (url, response.final_url or url), why)
 
 
 def _save(
@@ -396,8 +384,8 @@ def _parse_source(
     if response.status != "ok":
         too_fast = response.status == "http_error" and response.http_status == 429
         if too_fast:
-            # 回 HTTP 429（太快）和"访问过于频繁"一样记，这一轮不再向这个网站下载（_throttle）
-            _throttle(session, doc, url, response, paused, "HTTP 429")
+            # 回 HTTP 429（太快）和"访问过于频繁"一样记，这一轮不再向这个网站下载
+            _pause(paused, (url, response.final_url or url), "HTTP 429")
         reason = (
             THROTTLED_REASON
             if too_fast
@@ -459,7 +447,7 @@ def _parse_source(
             if late == THROTTLED_REASON or failure is None:
                 blocked = late
     if blocked == THROTTLED_REASON:
-        _throttle(session, doc, url, response, paused, "访问过于频繁")
+        _pause(paused, (url, response.final_url or url), "访问过于频繁")
         _save(
             session,
             doc,
@@ -731,6 +719,10 @@ def parse_lists(
         # 按现在的规则重读一次的（_rereadable）：(文件, 名单分类, 网址, 扩展名, 来源类型)，
         # 这一轮平常的读完以后再读
         rereads: list[tuple[Document, ListClassification, str, str, str]] = []
+        # 放到最后再试的（_retry_last）：(上次试的时间, 文件, 名单分类, 网址, 扩展名, 来源类型)。
+        # 再被挡回只停后面的：不会每一轮都先试它、一挡回就停站，让这个网站后面的文件一直读不到；
+        # 网站一直嫌快时每轮也只被挡回一次。上次试得早的先试，同一个网站上的几个轮流先试
+        retry_last: list[tuple[datetime, Document, ListClassification, str, str, str]] = []
         for doc, info in selected:
             path = urlsplit(doc.url).path.lower()
             direct_extension = path.rsplit(".", 1)[-1] if "." in path.rsplit("/", 1)[-1] else ""
@@ -750,7 +742,11 @@ def parse_lists(
                     )
                 )
                 if _should_attempt(record, direct_extension):
-                    if attachments_fetched >= attachment_limit:
+                    if _retry_last(record):
+                        retry_last.append(
+                            (record.attempted_at, doc, info, doc.url, direct_extension, "detail")
+                        )
+                    elif attachments_fetched >= attachment_limit:
                         attachments_deferred += 1
                     elif _parse_source(
                         session,
@@ -787,17 +783,22 @@ def parse_lists(
                 )
             )
             if _should_attempt(record):
-                _parse_source(
-                    session,
-                    doc,
-                    source_url,
-                    "html",
-                    "detail",
-                    info,
-                    fetcher,
-                    _ai_picker(ai_client, doc.title, ai_stats),
-                    paused=paused,
-                )
+                if _retry_last(record):
+                    retry_last.append(
+                        (record.attempted_at, doc, info, source_url, "html", "detail")
+                    )
+                else:
+                    _parse_source(
+                        session,
+                        doc,
+                        source_url,
+                        "html",
+                        "detail",
+                        info,
+                        fetcher,
+                        _ai_picker(ai_client, doc.title, ai_stats),
+                        paused=paused,
+                    )
             elif _rereadable(record, "html"):
                 rereads.append((doc, info, source_url, "html", "detail"))
             for attachment in detail.attachments:
@@ -811,6 +812,18 @@ def parse_lists(
                         rereads.append(
                             (doc, info, attachment.url, attachment.extension.lower(), "attachment")
                         )
+                    continue
+                if _retry_last(record):
+                    retry_last.append(
+                        (
+                            record.attempted_at,
+                            doc,
+                            info,
+                            attachment.url,
+                            attachment.extension.lower(),
+                            "attachment",
+                        )
+                    )
                     continue
                 downloadable = attachment.extension.lower() in SUPPORTED and _government_url(
                     attachment.url
@@ -835,6 +848,34 @@ def parse_lists(
         reread_count, reread_pending = _reread(
             session, rereads, fetcher, ai_client, ai_stats, paused
         )
+        # 同一份文件里同一个网址只试一次（附件题录里重复列了，记录只有一条；挑的时候看的是同一条
+        # 记录，不会一个放到最后、一个这一轮先读了）
+        tried: set[tuple[int, str]] = set()
+        for _, doc, info, url, extension, kind in sorted(
+            retry_last, key=lambda item: (item[0], item[1].id)
+        ):
+            if (doc.id, url) in tried:
+                continue
+            tried.add((doc.id, url))
+            # 详情页本身不算附件；别的都是以前下载过的文件（扩展名支持、政府网站）
+            counted = extension in SUPPORTED
+            if counted and attachments_fetched >= attachment_limit:
+                attachments_deferred += 1
+            elif _parse_source(
+                session,
+                doc,
+                url,
+                extension,
+                kind,
+                info,
+                fetcher,
+                _ai_picker(ai_client, doc.title, ai_stats),
+                paused=paused,
+            ):
+                if counted:
+                    attachments_fetched += 1
+            elif counted:
+                attachments_deferred += 1
     finally:
         if owned:
             fetcher.close()
