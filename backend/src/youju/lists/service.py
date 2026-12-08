@@ -56,9 +56,9 @@ LEGACY_REREAD_EXTENSIONS = WORD97_EXTENSIONS | {"et"}
 # 读的（那时还没有 AI 认列、parser._NAME_HEADERS_MORE 这些表头），"empty" 又是永久状态、不会再读，
 # 所以原因恰好是旧原话的按现在的规则重读一次（_rereadable，和上面一样不看时间）。去掉空白格以前
 # 因为超预算没读的 .xlsx（原因恰好是 parser.OVER_BUDGET）也重读一次。重读每轮最多 REREAD_LIMIT 份、
-# 新发的先读；重读的结果和平常一样写，仍读不出、解析出错的原状态和条目照旧、原因后面加
-# "；重读失败：……"（见 _save），不再是原话，所以只重读一次；抓取失败（网站临时出错、被限流）按
-# 平常的抓取失败记，6 小时后再试
+# 新发的先读；重读的结果和平常一样写，仍读不出、解析出错、链接已经没了的原状态和条目照旧、原因
+# 后面加"；重读失败：……"（见 _save），不再是原话，所以只重读一次；临时的抓取失败（断网、网站
+# 出错、被限流，_transient）按平常的抓取失败记，6 小时后再试
 LEGACY_NO_TABLE = "未识别到企业或机构名称表格"
 NO_TABLE = "没有识别到企业或机构名称表格"
 REREAD_LIMIT = 100
@@ -205,6 +205,16 @@ def _extension(url: str) -> str:
 
 
 _PAUSED = "这一轮被访问过于频繁挡回，停取"
+# 临时的抓取失败：断网、超时、到了这一轮的期限、robots.txt 暂时取不到；HTTP 429（太快）和 5xx
+# （网站出错、维护）。重读时只有这些按平常的抓取失败记（见 _save）
+_TRANSIENT_STATUSES = {"network_error", "deadline", "robots_error"}
+
+
+def _transient(response: FetchResult) -> bool:
+    if response.status in _TRANSIENT_STATUSES:
+        return True
+    status = response.http_status or 0
+    return response.status == "http_error" and (status == 429 or status >= 500)
 
 
 def _host(url: str) -> str:
@@ -212,17 +222,18 @@ def _host(url: str) -> str:
 
 
 def _fetch(fetcher: PoliteFetcher, url: str, paused: set[str] | None) -> FetchResult:
-    """取一个文件。paused：这一轮回过"访问过于频繁"的网站，不再去——跳转的每一跳也看
-    （PoliteFetcher.fetch 的 hop_allowed），不发请求，返回 site_paused。"""
+    """取一个文件。paused：这一轮回过"访问过于频繁"的网站，不再去——网址本身在这些网站上的不交给
+    取页器（不排队等限速、不查 robots），跳转的每一跳也看（PoliteFetcher.fetch 的 hop_allowed），
+    不发请求，返回 site_paused。"""
     if paused is None:
         return fetcher.fetch(url)
+    if _host(url) in paused:
+        return FetchResult(url, "site_paused", final_url=url, error=_PAUSED)
     if isinstance(fetcher, PoliteFetcher):
         return fetcher.fetch(
             url, hop_allowed=lambda target, record=True: _host(target) not in paused
         )
     # 测试用的假取页器不跟跳转
-    if _host(url) in paused:
-        return FetchResult(url, "site_paused", final_url=url, error=_PAUSED)
     return fetcher.fetch(url)
 
 
@@ -236,20 +247,22 @@ def _save(
     failure: str | None = None,
     partial_reason: str | None = None,
     reread: bool = False,
+    transient: bool = False,
 ) -> None:
-    """reread：按现在的规则重读一次（_rereadable）的结果。"""
+    """reread：按现在的规则重读一次（_rereadable）的结果。transient：临时的抓取失败（_transient）。"""
     if _url_too_long(url):
         return
     record = session.scalar(
         select(ListParse).where(ListParse.document_id == doc.id, ListParse.source_url == url)
     )
-    # 按现在的规则重读时抓取失败（网站临时出错、被"访问过于频繁"挡回来等）：是暂时的，往下按
-    # 平常的抓取失败记（failed，6 小时后再试，不再占重读的名额；打不开的链接和平常一样每 6 小时
-    # 试一次）。只对没有名单的记录（读出空、暂不支持的）这样做，不会清掉已读到的企业
+    # 按现在的规则重读时临时的抓取失败（断网、网站出错、被"访问过于频繁"挡回来等）：往下按平常的
+    # 抓取失败记（failed，6 小时后再试，不再占重读的名额）。只对没有名单的记录（读出空、暂不支持的）
+    # 这样做，不会清掉已读到的企业。链接已经没了（404 等）、robots 不让抓的不算临时的，和解析出错
+    # 一样记"重读失败"、不再重读：不然以前读不出的旧链接都会变成每 6 小时试一次
     fetch_failed_reread = (
         reread
+        and transient
         and failure is not None
-        and failure.startswith("抓取失败")
         and record is not None
         and record.status in ("empty", "unsupported")
     )
@@ -338,7 +351,17 @@ def _parse_source(
             if response.status == "unsupported_host"
             else f"抓取失败：{response.status}"
         )
-        _save(session, doc, url, kind, classification, None, reason, reread=reread)
+        _save(
+            session,
+            doc,
+            url,
+            kind,
+            classification,
+            None,
+            reason,
+            reread=reread,
+            transient=_transient(response),
+        )
         return True
     if not _government_url(response.final_url or url):
         _save(session, doc, url, kind, classification, None, "非政府网站重定向", reread=reread)
@@ -354,7 +377,17 @@ def _parse_source(
             if hosts:
                 paused.update(hosts)
                 log.warning("名单：%s 回了访问过于频繁，这一轮不再下载", "、".join(sorted(hosts)))
-        _save(session, doc, url, kind, classification, None, THROTTLED_REASON, reread=reread)
+        _save(
+            session,
+            doc,
+            url,
+            kind,
+            classification,
+            None,
+            THROTTLED_REASON,
+            reread=reread,
+            transient=True,
+        )
         return True
     try:
         partial_reason = None

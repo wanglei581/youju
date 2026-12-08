@@ -285,3 +285,50 @@ def test_mobile_copy_is_not_proof_for_refetch(host, mobile) -> None:
     assert not set(BODY) & set(lines)
     # 页面上别的网页字照样作证
     assert any("发布日期" in line for line in lines)
+
+
+@pytest.mark.parametrize(
+    ("host", "mobile", "pc"),
+    [
+        ("zjamr.zj.gov.cn", "<div class='nr_content'>", detail._class_xpath("nr_pc")),
+        ("zshbj.zhoushan.gov.cn", "<div class='m-main-body'>", '//*[@id="pc"]'),
+    ],
+)
+@pytest.mark.parametrize("main", ["box", "pc"])
+def test_mobile_copy_is_not_proof_whatever_the_old_body_node(
+    host, mobile, pc, main, monkeypatch
+) -> None:
+    """原来的正文区（_body_node）恰好就是规则里的电脑版框（box），或者是包着电脑版、不包手机版的
+    外框、规则框又没用上（pc）时，手机版那份同样不作证（agy 审阅 12/08 第三轮）。"""
+    marker = "<p>手机版多出来的一段：示例事项的补充说明</p>"
+    page = _page(host).replace(mobile, mobile + marker)
+    url = f"https://{host}/art/2026/12/4/art_5.html"
+    path = detail._SITE_TEXT_SELECTORS[host] if main == "box" else pc
+    if main == "pc":
+        _without_site_text(monkeypatch)
+    monkeypatch.setattr(detail, "_body_node", lambda root, site: root.xpath(path)[0])
+    lines = outside_body_lines(page, url)
+    assert lines is not None
+    assert not any("手机版多出来的一段" in line for line in lines)
+    assert not set(BODY) & set(lines)
+
+
+def test_image_only_site_text_box_still_counts(monkeypatch) -> None:
+    """规则框里只有图片（扫描的通知）也算一个框：嘉兴科技局 .cnt-1 下面另有一个够长的 div 时分不清
+    哪个是正文，照旧用原来的正文区，不把那个 div 当正文（agy 审阅 12/08 第三轮）。"""
+    host = "kjj.jiaxing.gov.cn"
+    links = (
+        "<div><p>相关链接：关于开展示例工作的补充说明、材料清单、报送方式和常见问题的解答</p></div>"
+    )
+    page = (
+        _page(host)
+        .replace(_CONTENT, "<p><img src='/a.jpg'/></p>")
+        .replace("<table><tr><td><a href", links + "<table><tr><td><a href")
+    )
+    url = f"https://{host}/art/2026/12/4/art_6.html"
+    result = parse_detail(page, url)
+    assert "相关链接" not in result.body_text.splitlines()[0]
+    lines = outside_body_lines(page, url)
+    _without_site_text(monkeypatch)
+    assert parse_detail(page, url) == result
+    assert outside_body_lines(page, url) == lines

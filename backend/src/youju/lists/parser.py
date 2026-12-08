@@ -69,6 +69,14 @@ _NAME_HEADERS_MORE_EXACT = ("银行名称", "保险机构")
 # 第二遍认作表头的格，去掉括号里的说明以后最多这么多字：数据格里也常有第二遍的词（"……项目建设
 # 单位为……"），表头格都很短
 _SECOND_HEADER_CHARS = 15
+# 第二遍认作名称列的表头格要以这些结尾：第二遍的词，或词后面加"名称""全称""名单"（"承担单位名称"
+# "建设单位名单"）；用"/"写了几种的（"参赛企业/团队名称""参赛单位/团队"）有一段这样结尾就算。
+# 只认结尾："申报主体类别""参赛企业组别"是类别列，常排在名称列前面
+_SECOND_ENDINGS = tuple(
+    f"{term}{tail}" for term in _NAME_HEADERS_MORE for tail in ("", "名称", "全称", "名单")
+)
+# 表头格末尾的标记（必填的"*"、冒号等），比对结尾时去掉
+_HEADER_MARKS = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9]+$")
 _CODE_HEADERS = ("统一社会信用代码", "统一信用代码", "社会信用代码")
 _REGION_HEADERS = ("所在地", "注册地", "所属地区", "所属区市", "地区", "地市", "区县", "所属区县")
 _PERSON_HEADERS = ("联系人", "法定代表人", "负责人", "姓名", "电话", "身份证", "手机号", "银行账号")
@@ -106,8 +114,9 @@ class _TableBudget:
     text_chars: int = 0
     raw_cells: int = 0
     raw_rows: int = 0
-    # 按原来的读法看过的表（_main_entries 记下），整份文件一条也没读出时第二遍再看（_second_pass）
-    tables: list[list[list[object]]] = field(default_factory=list)
+    # 按原来的读法看过的表（_main_entries 记下），整份文件一条也没读出时第二遍再看（_second_pass）；
+    # 连在一起读的（PDF 各页的表）带着每张表第一行的行号
+    tables: list[tuple[list[list[object]], frozenset[int]]] = field(default_factory=list)
 
     def read(
         self, rows: Iterable[list[object] | tuple[object, ...]], *, trim: bool = False
@@ -230,10 +239,12 @@ def _main_entries(
     materialized: list[list[object]],
     pick_name_column: NameColumnPicker | None,
     budget: _TableBudget,
+    starts: frozenset[int] = frozenset(),
 ) -> list[ParsedEntry]:
     """原来的读法：原有表头；一条也没抽到、又传了 pick_name_column 时请 AI 认列。读过的表记在
-    budget.tables，整份文件一条也没读出时第二遍再看。"""
-    budget.tables.append(materialized)
+    budget.tables，整份文件一条也没读出时第二遍再看。starts：几张表连在一起读时（PDF 各页的表），
+    每张表第一行的行号，第二遍用（见 _rule_entries）。"""
+    budget.tables.append((materialized, starts))
     output = _rule_entries(materialized)
     if output or pick_name_column is None:
         return output
@@ -244,19 +255,49 @@ def _second_pass(budget: _TableBudget) -> list[ParsedEntry]:
     """第二遍：整份文件按原来的读法一条也没读出时，按 _NAME_HEADERS_MORE 把读过的表再找一遍。
     只在这时用：原来读得出的文件（哪怕只读出其中一张表）结果不变，别的表里专家的机构、另一类
     名单的单位不会因为第二遍记成上榜。"""
-    return [entry for rows in budget.tables for entry in _rule_entries(rows, second=True)]
+    return [
+        entry
+        for rows, starts in budget.tables
+        for entry in _rule_entries(rows, second=True, starts=starts)
+    ]
 
 
 def _second_header_index(headers: list[str]) -> int | None:
-    """第二遍的名称列表头：第一个带第二遍的词、去掉括号里的说明不超过 _SECOND_HEADER_CHARS 字的格
-    （数据格里也常有这些词，"……项目建设单位为……"这种长句不算）。"""
+    """第二遍的名称列表头：第一个这样的格——去掉括号里的说明以后不超过 _SECOND_HEADER_CHARS 字
+    （数据格里也常有第二遍的词，"……项目建设单位为……"这种长句不算），按"/"分开的某一段去掉末尾的
+    标记以后以 _SECOND_ENDINGS 结尾（"申报主体类别"这种类别列不算），或整格等于
+    _NAME_HEADERS_MORE_EXACT；不带人员字样（"依托单位联系人"）。"""
     for i, header in enumerate(headers):
+        bare = _HEADER_NOTE.sub("", header)
         if (
-            len(_HEADER_NOTE.sub("", header)) <= _SECOND_HEADER_CHARS
-            and _header_index([header], _NAME_HEADERS_MORE, _NAME_HEADERS_MORE_EXACT) is not None
+            len(_HEADER_MARKS.sub("", bare)) <= _SECOND_HEADER_CHARS
+            and (
+                header in _NAME_HEADERS_MORE_EXACT
+                or any(
+                    _HEADER_MARKS.sub("", part).endswith(_SECOND_ENDINGS)
+                    for part in bare.split("/")
+                )
+            )
+            and not any(term in header for term in _PERSON_HEADERS)
         ):
             return i
     return None
+
+
+def _data_row(cells: list[str], indices: tuple[int, int | None, int | None, int | None]) -> bool:
+    """第二遍：已经认了表头时，这一行是数据行（不当新表头）——名称列上是机构名称（有信用代码的
+    按代码算，和抽名称时一样），或者序号列上是数字。"""
+    name_i, code_i, _, sequence_i = indices
+    code = (
+        normalize_credit_code(cells[code_i]) if code_i is not None and code_i < len(cells) else None
+    )
+    if name_i < len(cells) and valid_org_name(cells[name_i].strip(), code):
+        return True
+    return (
+        sequence_i is not None
+        and sequence_i < len(cells)
+        and re.fullmatch(r"\d{1,8}", cells[sequence_i]) is not None
+    )
 
 
 def _picked_entries(rows: list[list[object]], pick: NameColumnPicker) -> list[ParsedEntry]:
@@ -292,28 +333,35 @@ def _picked_entries(rows: list[list[object]], pick: NameColumnPicker) -> list[Pa
     return output
 
 
-def _rule_entries(rows: list[list[object]], *, second: bool = False) -> list[ParsedEntry]:
+def _rule_entries(
+    rows: list[list[object]], *, second: bool = False, starts: frozenset[int] = frozenset()
+) -> list[ParsedEntry]:
     """second：第二遍（_second_pass），认表头比原来的严，因为数据格里也常有第二遍的词（类别一列
-    写"机构"，项目名里带"建设单位"）：表头格要短（_second_header_index）；已经认了表头、这一行在
-    原来的名称列上是个机构名称的是数据行，不当新表头；读出第一家以后表头就定下来，后面的行都当
-    数据。抽出来的名称本身就是表头的字（"参赛企业""保险机构"，多页表格每页重复的表头）的不要。"""
+    写"保险机构"，项目名里带"建设单位"）：表头格要短、以第二遍的词结尾（_second_header_index）；
+    已经认了表头时，数据行（_data_row）不当新表头；在这个表头下读出企业以后，只有带"序号"格的行
+    （同一张表里另起的小表）、或者一张表的第一行（starts：PDF 各页的表连在一起读，后面一张表换了
+    表头）才当新表头，没有表头的续页接着用前面的表头。抽出来的名称本身像第二遍的表头（"参赛企业"
+    "保险机构"，多页表格每页重复的表头）的不要。"""
     output: list[ParsedEntry] = []
     headers: list[str] | None = None
     indices: tuple[int, int | None, int | None, int | None] | None = None
-    for row in rows:
+    found = False  # 第二遍：当前表头下读出过企业
+    for number, row in enumerate(rows):
         cells = [_cell(value) for value in row]
         current = [normalize_name(value) for value in cells]
         if not second:
             name_index = _header_index(current, _NAME_HEADERS, _NAME_HEADERS_EXACT)
-        elif output:
-            name_index = None
         else:
             name_index = _second_header_index(current)
             if (
                 name_index is not None
                 and indices is not None
-                and indices[0] < len(cells)
-                and valid_org_name(cells[indices[0]].strip(), None)
+                and (
+                    _data_row(cells, indices)
+                    or (
+                        found and number not in starts and _header_index(current, ("序号",)) is None
+                    )
+                )
             ):
                 name_index = None
         if name_index is not None:
@@ -324,6 +372,7 @@ def _rule_entries(rows: list[list[object]], *, second: bool = False) -> list[Par
                 _header_index(headers, _REGION_HEADERS),
                 _header_index(headers, ("序号",)),
             )
+            found = False
             continue
         if indices is None or headers is None:
             continue
@@ -340,6 +389,7 @@ def _rule_entries(rows: list[list[object]], *, second: bool = False) -> list[Par
             continue
         if second and _second_header_index([normalize_name(raw_name)]) is not None:
             continue
+        found = True
         sequence = cells[sequence_i] if sequence_i is not None and sequence_i < len(cells) else ""
         sequence = sequence if re.fullmatch(r"\d{1,8}", sequence) else None
         region = cells[region_i].strip() if region_i is not None and region_i < len(cells) else ""
@@ -591,15 +641,17 @@ def parse_attachment_result(
             raise ValueError("不是 PDF 文件")
         found = _read_pdf(data)
         rows: list[list[object]] = []
+        starts: set[int] = set()
         page_count = found["pages"]
         if page_count > MAX_PDF_PAGES:
             failure_reason = f"PDF 共{page_count}页，仅解析前{MAX_PDF_PAGES}页"
         for table in found["tables"]:
+            starts.add(len(rows))
             rows.extend(budget.read(table))
         if not found["has_text"]:
             reason = f"；{failure_reason}" if failure_reason else ""
             raise ValueError(f"暂不支持扫描件{reason}")
-        entries.extend(_main_entries(rows, pick_name_column, budget))
+        entries.extend(_main_entries(rows, pick_name_column, budget, frozenset(starts)))
     elif extension in {"xlsx", "xls", "et"}:
         entries.extend(_sheet_entries(data, extension, pick_name_column, budget))
     elif extension == "docx":

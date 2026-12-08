@@ -405,7 +405,7 @@ def _class_xpath(name: str) -> str:
 # "上一篇/下一篇"的 9 个网站，每个网站抽 30 页左右核过）。和上面的不同：找发文机关、文号、发布日期
 # 仍按原来的正文区（_body_node），结果和以前一样——正文区收窄以后，标题落到"正文前面的字"里，
 # 标题里提到的别的文件的文号（"关于废止……〔2021〕38号……的通知"）会被当成这份文件的文号。
-# 网站改版、页面上找不到这里写的元素（或不到 20 字）、够 20 字的不止一个（分不清哪个是正文）、
+# 网站改版、页面上找不到这里写的元素（或不到 20 字）、有字或图片的不止一个（分不清哪个是正文）、
 # 或者框里取出来的算不上正文（只有一张图片这类）时，照旧用原来的正文区（_text_node）。
 _SITE_TEXT_SELECTORS = {
     # 广东生态环境厅：通用规则选到 .content（"现在位置"、来源、"【字体：小 中 大】""分享到"）
@@ -2439,17 +2439,18 @@ def _text_node(
     main_node: etree._Element | None,
     dialogs: frozenset = frozenset(),
 ) -> tuple[etree._Element | None, frozenset]:
-    """取正文用的正文区和区里跳过的块。_SITE_TEXT_SELECTORS 的网站先用那里写的框；框找不到、不到
-    20 字、够 20 字的不止一个，或者框里取出来的算不上正文（只有一张图片这类）时，照旧用原来的
-    正文区 main_node（_body_node 选的，和加这些规则以前完全一样）。parse_detail 和
-    outside_body_lines 都用这里，refetch-bodies 核对去掉的行时和取正文是同一个区。"""
+    """取正文用的正文区和区里跳过的块。_SITE_TEXT_SELECTORS 的网站先用那里写的框；框找不到、
+    有字或有图片的框不止一个（分不清哪个是正文：只有一张扫描图的正文框也算一个）、唯一的框不到
+    20 字，或者框里取出来的算不上正文（只有一张图片这类）时，照旧用原来的正文区 main_node
+    （_body_node 选的，和加这些规则以前完全一样）。parse_detail 和 outside_body_lines 都用这里，
+    refetch-bodies 核对去掉的行时和取正文是同一个区。"""
     selector = _SITE_TEXT_SELECTORS.get(host)
     boxes = (
-        [n for n in root.xpath(selector) if len(" ".join(_plain_lines(n))) >= 20]
+        [n for n in root.xpath(selector) if _plain_lines(n) or n.xpath(".//img")]
         if selector
         else []
     )
-    if len(boxes) == 1:
+    if len(boxes) == 1 and len(" ".join(_plain_lines(boxes[0]))) >= 20:
         node = boxes[0]
         skipped = _skipped_blocks(node, host, site_text=True)
         if not _no_body(_plain_lines(node, skipped | dialogs)):
@@ -2966,10 +2967,13 @@ def outside_body_lines(html_text: str, url: str) -> list[str] | None:
     node, skipped = _text_node(root, host, main_node, dialogs)
     if not body or node is None:
         return None
-    # 用了 _SITE_TEXT_SELECTORS 的框时，_SITE_TEXT_COPIES 的手机版那份不作证（包着电脑版的除外）
-    copy_path = _SITE_TEXT_COPIES.get(host) if node is not main_node else None
+    # _SITE_TEXT_COPIES 的手机版那份不作证：不管正文区是规则里的框，还是原来的正文区恰好就是电脑版
+    # 那块（或包着电脑版、不包手机版）。正文区本身和包着正文区的除外
+    copy_path = _SITE_TEXT_COPIES.get(host)
     copies = frozenset(
-        e for e in (root.xpath(copy_path) if copy_path else []) if e not in node.iterancestors()
+        e
+        for e in (root.xpath(copy_path) if copy_path else [])
+        if e is not node and e not in node.iterancestors()
     )
     # 从 body 开始遍历前，也检查 html 等祖先；隐藏祖先不能被可见子元素“覆盖”。
     if any(

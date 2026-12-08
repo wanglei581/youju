@@ -141,6 +141,73 @@ def test_second_pass_headers_are_stricter() -> None:
     )
     # 单写"机构"的不认（网页排版表格的导航里常有）
     assert _names([["首页", "机构", "新闻"], ["", "示例科技有限公司", ""]]) == []
+    # 没有序号列的表：读出企业以后，名称空着、类别写着"保险机构"的行也不当新表头（不带"序号"格）
+    no_sequence = [
+        ["承担单位", "类别"],
+        ["示例研究院", "高校"],
+        ["", "保险机构"],
+        ["示例大学", "高校"],
+    ]
+    assert _names(no_sequence) == ["示例研究院", "示例大学"]
+
+
+def test_second_pass_header_must_end_with_the_words() -> None:
+    """第二遍的表头格要以第二遍的词（或词加"名称""全称"）结尾："申报主体类别""参赛企业组别"是类别
+    列，排在名称列前面也不当名称列（agy 审阅 12/08 第三轮）。括号里的说明、末尾的"*"不算。"""
+    rows = [["序号", "申报主体类别", "申报主体"], ["1", "企业", "示例科技有限公司"]]
+    assert _names(rows) == ["示例科技有限公司"]
+    rows = [["序号", "参赛企业组别", "参赛企业"], ["1", "成长组", "示例材料有限公司"]]
+    assert _names(rows) == ["示例材料有限公司"]
+    assert _names([["项目承担单位*"], ["示例研究院"]]) == ["示例研究院"]
+    assert _names([["申报主体名称（盖章）"], ["示例电子有限公司"]]) == ["示例电子有限公司"]
+    # 用"/"写了几种的、"名单"结尾的（12/08 线上名单里的写法）
+    rows = [["序号", "项目名称", "参赛企业/团队名称"], ["1", "示例项目", "示例智能科技有限公司"]]
+    assert _names(rows) == ["示例智能科技有限公司"]
+    rows = [["序号", "项目名称", "参赛单位/团队"], ["1", "示例项目", "示例材料有限公司"]]
+    assert _names(rows) == ["示例材料有限公司"]
+    assert _names([["序号", "建设单位名单"], ["1", "示例研究院"]]) == ["示例研究院"]
+    assert _names([["序号", "申报主体类别/组别", "申报主体"], ["1", "企业", "示例研究院"]]) == [
+        "示例研究院"
+    ]
+
+
+def test_second_pass_data_rows_are_not_headers() -> None:
+    """已经认了表头时，序号列上是数字、或者名称列上是机构名称（有信用代码的按代码算，和抽名称时
+    一样）的是数据行，不当新表头——哪怕还没读出一家（agy 审阅 12/08 第三轮）。"""
+    rows = [["序号", "承担单位", "类别"], ["1", "", "保险机构"], ["2", "示例研究院", "高校"]]
+    assert _names(rows) == ["示例研究院"]
+    with_code = [
+        ["承担单位", "统一社会信用代码", "类别"],
+        ["示例甲方经营部", "91330ABCDEFGHJKLMD", "保险机构"],
+        ["示例研究院", "", "高校"],
+    ]
+    assert _names(with_code) == ["示例甲方经营部", "示例研究院"]
+
+
+def test_second_pass_new_table_header(monkeypatch) -> None:
+    """读出企业以后又换了表头：PDF 各页的表连在一起读，后面一张表第一行是新表头的（不带"序号"
+    也算）按新表头读，没有表头的续页接着用前面的表头；同一张表里另起的小表，带"序号"格的表头行
+    算新表头（agy 审阅 12/08 第三轮）。"""
+    tables = [
+        [["序号", "项目名称", "承担单位"], ["1", "示例攻关项目", "示例甲科技有限公司"]],
+        [["类别", "依托单位", "推荐单位"], ["平台", "示例乙研究院", "示例市某某局"]],
+        [["基地", "示例丙材料有限公司", "示例市某某局"]],
+    ]
+    monkeypatch.setattr(
+        parser, "_read_pdf", lambda data: {"pages": 2, "tables": tables, "has_text": True}
+    )
+    assert [e.name for e in parse_attachment(b"%PDF-1.7 sample", "pdf")] == [
+        "示例甲科技有限公司",
+        "示例乙研究院",
+        "示例丙材料有限公司",
+    ]
+    sub_tables = [
+        ["序号", "项目名称", "承担单位"],
+        ["1", "示例攻关项目", "示例甲科技有限公司"],
+        ["序号", "依托单位", "推荐单位"],
+        ["1", "示例乙研究院", "示例市某某局"],
+    ]
+    assert _names(sub_tables) == ["示例甲科技有限公司", "示例乙研究院"]
 
 
 def _wide_xlsx(rows: list[list[object]], width: int = 16_000, blank_rows: int = 0) -> bytes:
@@ -437,6 +504,42 @@ def test_reread_fetch_failure_is_retried_later(session) -> None:
     assert (record.status, record.entry_count) == ("ok", 1)
 
 
+@pytest.mark.parametrize(
+    ("response", "retried"),
+    [
+        (FetchResult("", "http_error", http_status=503, error="HTTP 503"), True),
+        (FetchResult("", "http_error", http_status=429, error="HTTP 429"), True),
+        (FetchResult("", "deadline", error="到了这一轮的期限"), True),
+        (FetchResult("", "http_error", http_status=404, error="HTTP 404"), False),
+        (FetchResult("", "http_error", http_status=410, error="HTTP 410"), False),
+        (FetchResult("", "robots_disallowed", error="robots.txt 不允许抓取该页面"), False),
+    ],
+)
+def test_reread_gone_link_is_not_retried(session, response, retried) -> None:
+    """重读时只有临时的抓取失败（网站出错、限流、到期）按平常的抓取失败记、6 小时后再试；链接已经
+    没了（404、410）、robots 不让抓的，原状态照旧、原因后面记上，不再重读——不然以前读不出的旧
+    链接都会变成每 6 小时试一次（agy 审阅 12/08 第三轮）。"""
+    url = "https://kjt.example.gov.cn/files/2026-gone.xlsx"
+    document = _direct_list(session, url, date(2026, 11, 2), "empty", LEGACY_NO_TABLE)
+    response.url = response.final_url = url
+    fake = FakeFetcher({url: response})
+
+    parse_lists(session, fetcher=fake)
+    record = session.query(ListParse).filter_by(document_id=document.id).one()
+    reason = f"抓取失败：{response.status}"
+    if retried:
+        assert (record.status, record.failure_reason) == ("failed", reason)
+    else:
+        assert (record.status, record.failure_reason) == (
+            "empty",
+            f"{LEGACY_NO_TABLE}；重读失败：{reason}",
+        )
+    record.attempted_at = datetime.now(UTC) - timedelta(hours=7)
+    session.commit()
+    parse_lists(session, fetcher=fake)
+    assert fake.calls == ([url, url] if retried else [url])
+
+
 def test_rereads_are_newest_first_and_limited(session, monkeypatch) -> None:
     monkeypatch.setattr(list_service, "REREAD_LIMIT", 1)
     old = "https://kjt.example.gov.cn/files/2026-old.xlsx"
@@ -687,6 +790,12 @@ def test_paused_site_is_not_reached_through_a_redirect() -> None:
     )
     assert result.status == "site_paused"
     assert list_service._fetch(fetcher, "https://jxt.example.gov.cn/a.xlsx", set()).status == "ok"
+    # 网址本身就在停取的网站上：不交给取页器（不排队等限速、不查 robots；agy 审阅 12/08 第三轮）
+    fetcher.asked.clear()
+    result = list_service._fetch(
+        fetcher, "https://kjt.example.gov.cn/b.xlsx", {"kjt.example.gov.cn"}
+    )
+    assert (result.status, fetcher.asked) == ("site_paused", [])
 
 
 def _notice(
