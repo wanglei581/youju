@@ -9,7 +9,6 @@ from dataclasses import dataclass, field
 import xlrd
 from docx import Document as DocxDocument
 from docx.table import Table as DocxTable
-from docx.table import _Cell as DocxCell
 from lxml import html
 from openpyxl import load_workbook
 
@@ -346,7 +345,12 @@ def _bare_header(cell: str) -> str:
 
 
 def _second_header_index(headers: list[str]) -> int | None:
-    """第二遍的名称列表头：第一个这样的格——去掉括号里的说明以后不超过 _SECOND_HEADER_CHARS 字
+    """第二遍的名称列表头：第一个这样的格（_second_header_cells）。"""
+    return next(_second_header_cells(headers), None)
+
+
+def _second_header_cells(headers: list[str]) -> Iterator[int]:
+    """第二遍的名称列表头可以是这一行的哪几格：去掉括号里的说明以后不超过 _SECOND_HEADER_CHARS 字
     （数据格里也常有第二遍的词，"……项目建设单位为……"这种长句不算），按"/"分开的某一段去掉末尾的
     标记以后以 _SECOND_ENDINGS 结尾（"申报主体类别"这种类别列不算；以 _SECOND_LIST_ENDINGS 结尾
     的要这一行有两种以上的字），或整格等于 _NAME_HEADERS_MORE_EXACT；不带人员字样（"依托单位
@@ -364,8 +368,7 @@ def _second_header_index(headers: list[str]) -> int | None:
             )
             and not any(term in header for term in _PERSON_HEADERS)
         ):
-            return i
-    return None
+            yield i
 
 
 def _data_row(cells: list[str], indices: tuple[int, int | None, int | None, int | None]) -> bool:
@@ -482,13 +485,15 @@ def _header_second_row(
       说人的格（_PERSON_HEADERS）。"承担单位"或标题一格跨满整张表、下面"名称|姓名|职称"（"姓名"和
       名称列同在一格下面）、不跨列的"类别"下面"推荐单位"不算；
     - 名称列上写着字、名称列的表头又不跨列时（_name_spans 不成立），"建设单位""运营单位"这类第二遍
-      的词的格（不在名称列上）上面那一格也要不是名称列上面那一格、跨两列以上："牵头单位"单独一列
-      下面"名称"、跨两列的"成员"下面分"建设单位""运营单位"是第二行；"承担单位"单独一列下面"名称"、
-      不跨列的"项目"下面"建设单位"是另一张表的表头（agy 审阅 12/09 第十九轮）；
+      的词的格（_second_header_cells，按这一行认："建设单位名单"这种要这一行有两种以上的字）上面
+      那一格也要不是名称列上面那一格、跨两列以上："牵头单位"单独一列下面"名称"、跨两列的"成员"
+      下面分"建设单位""运营单位"是第二行；"承担单位"单独一列下面"名称"、不跨列的"项目"下面
+      "建设单位"是另一张表的表头（agy 审阅 12/09 第十九、二十轮）；
     - 别的格不管（"金额"下面的"万元"，上下两行一样的"地区"）。
     名称列上是别的表头字的不算（个人名单里的"所在单位""毕业院校"，说项目的"项目名称"；agy 审阅 12/08
     第十三、十四轮）。agy 审阅第十六轮：只认说人的格太死；12/09 第十七轮：每一格都要在跨列的格下面
-    又太严；第十九轮：第二遍的词的格不看跨列。current 是规范化以后的各格（normalize_name）。"""
+    又太严；第十九轮：第二遍的词的格不看跨列；第二十轮：一格一格认漏了"建设单位名单"。current 是
+    规范化以后的各格（normalize_name）。"""
     name_i = indices[0]
     name = current[name_i] if name_i < len(current) else ""
     if name and not any(
@@ -496,10 +501,12 @@ def _header_second_row(
     ):
         return False
     name_cell = _left_cell(headers, name_i)
-    strict = not _name_spans(headers, current, name_i)
+    second = (
+        set(_second_header_cells(current)) if not _name_spans(headers, current, name_i) else set()
+    )
     for column, cell in enumerate(current):
         foreign = _foreign_word(cell)
-        if not foreign and (not strict or _second_header_index([cell]) is None):
+        if not foreign and column not in second:
             continue
         above = _left_cell(headers, column)
         if above is None or above == name_cell:
@@ -1073,7 +1080,7 @@ def _docx_entries(
             )
         )
     if not entries:
-        # 整份文件按原来的读法一条也没读出：第二遍用竖着合并的格只在最上面一行有字的各行
+        # 整份文件按原来的读法一条也没读出：第二遍用合并的格只在最左上一格有字的各行
         # （_docx_rows），格数和原来一样，另算预算
         fresh = _TableBudget()
         budget.tables = [
@@ -1084,13 +1091,21 @@ def _docx_entries(
 
 
 def _docx_rows(table: DocxTable) -> Iterator[list[str]]:
-    """第二遍读 Word 用的各行（和 row.cells 一样多、先后一样）：每格按文件里它自己的字读——竖着合并
-    的格只有最上面一格有字，下面几格是空的，和 xlsx、PDF、展开的网页一样。python-docx 的 row.cells
-    每行都给最上面那格的字，两行表头里上下合并的"序号""承担单位"在第二行又出现一遍，会当成另一张
-    表自己的表头（agy 审阅 12/09 第十八、十九轮；按字猜会把 xlsx 里真的另一张表的"序号"也清掉）。
-    横着合并的格照旧每格都是这几个字。"""
+    """第二遍读 Word 用的各行：和第一遍用的 row.cells 一格一格对应，合并的格只有最左上一格有字、
+    别的是空格子，和 xlsx、PDF、展开的网页一样。row.cells 给合并进去的每一格都是那几个字：两行表头
+    里上下合并的"序号""承担单位"在第二行又出现一遍，会当成另一张表自己的表头；跨两列的"参赛企业"
+    看着像两格有字（agy 审阅 12/09 第十八到二十轮；按字猜会把 xlsx 里真的另一张表的"序号"也清掉）。
+    上下合并的下面几格里文件中另外写着的字（Word 不显示）也不读。格数和 row.cells 一样、字只少不多，
+    第一遍没超预算这里也不会超。"""
     for row in table.rows:
-        yield [DocxCell(tc, table).text for tc in row._tr.tc_lst for _ in range(tc.grid_span)]
+        texts: list[str] = []
+        previous = None
+        for cell in row.cells:
+            # row.cells 里同一格接连出现是横着合并的，格在上面的行里是竖着合并的
+            first = cell._tc is not previous and cell._tc.getparent() is row._tr
+            texts.append(cell.text if first else "")
+            previous = cell._tc
+        yield texts
 
 
 _META_CHARSET = re.compile(rb"charset\s*=\s*[\"']?\s*([A-Za-z0-9_-]+)", re.I)

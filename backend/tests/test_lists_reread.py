@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 from docx import Document as DocxDocument
+from docx.table import _Cell as DocxCell
 from openpyxl import Workbook
 from openpyxl.styles import Font
 
@@ -1507,6 +1508,9 @@ def test_second_pass_header_second_row_under_merged_cells() -> None:
         ["批次", "名称", "建设单位"],
         ["一", "示例项目", "示例丙建设有限公司"],
     ]
+    assert [e.name for e in parser._rule_entries(rows, second=True)] == ["示例丙建设有限公司"]
+    # "建设单位名单"（这一行有两种以上的字才算第二遍的表头）也一样（agy 审阅 12/09 第二十轮）
+    rows[1][2] = "建设单位名单"
     assert [e.name for e in parser._rule_entries(rows, second=True)] == ["示例丙建设有限公司"]
     # "建设单位"上面是不跨列的"负责人"也一样（说人的格只给"姓名"这类格用）
     rows = [
@@ -3272,10 +3276,12 @@ def test_detail_page_is_not_reread_when_names_are_in_attachments(session) -> Non
 
 
 def _docx(
-    rows: list[list[str | None]], merges: list[tuple[tuple[int, int], tuple[int, int]]]
+    rows: list[list[str | None]],
+    merges: list[tuple[tuple[int, int], tuple[int, int]]],
+    hidden: dict[tuple[int, int], str] | None = None,
 ) -> bytes:
     """造一份只有一张表的 Word：先按 merges 合并格（python-docx 的 merge），再填字，None 是合并
-    进去的格。"""
+    进去的格；hidden：(行, 这一行文件里的第几格) → 合并进去的格里另外写着的字（Word 不显示）。"""
     document = DocxDocument()
     table = document.add_table(rows=len(rows), cols=len(rows[0]))
     for (top, left), (bottom, right) in merges:
@@ -3284,15 +3290,17 @@ def _docx(
         for c, text in enumerate(row):
             if text is not None:
                 table.cell(r, c).text = text
+    for (r, i), text in (hidden or {}).items():
+        DocxCell(table.rows[r]._tr.tc_lst[i], table).paragraphs[0].add_run(text)
     buffer = BytesIO()
     document.save(buffer)
     return buffer.getvalue()
 
 
-def test_second_pass_word_vertical_merges() -> None:
-    """第二遍读 Word：竖着合并的格只在最上面一行有字（python-docx 的 row.cells 每行都给最上面那格的
-    字，上下合并的"序号"在第二行又出现一遍，会当成另一张表的表头；agy 审阅 12/09 第十八、十九
-    轮）。"""
+def test_second_pass_word_merges() -> None:
+    """第二遍读 Word：合并的格只在最左上一格有字（python-docx 的 row.cells 给合并进去的每一格都是
+    那几个字，上下合并的"序号"在第二行又出现一遍，会当成另一张表的表头；agy 审阅 12/09 第十八到
+    二十轮）。"""
     a, c, d = "示例甲有限公司", "示例丙建设有限公司", "示例丁运营有限公司"
     cases = [
         # "序号"上下合并、"承担单位"跨两列下面分"名称""地址"
@@ -3348,6 +3356,31 @@ def test_second_pass_word_vertical_merges() -> None:
     # 没有序号的表头
     rows = [["承担单位", "成员", None], [None, "建设单位", "运营单位"], [a, c, d]]
     found = parse_attachment(_docx(rows, [((0, 0), (1, 0)), ((0, 1), (0, 2))]), "docx")
+    assert [e.name for e in found] == [a]
+    # 竖着合并的下面几格里文件中另外写着的字（Word 不显示）不读
+    rows = [
+        ["序号", "承担单位", None],
+        [None, "名称", "地址"],
+        ["1", a, "示例地址"],
+        ["2", None, "示例地址二"],
+    ]
+    merges = [((0, 0), (1, 0)), ((0, 1), (0, 2)), ((2, 1), (3, 1))]
+    found = parse_attachment(_docx(rows, merges, {(3, 1): "示例乙有限公司"}), "docx")
+    assert [(e.name, e.sequence) for e in found] == [(a, "1")]
+    # 跨两列的"参赛企业"和 xlsx 里一样是只有一格有字的表头：先不读以后又出现一样的行，下面几行没有
+    # 机构名称的不接着读
+    rows = [
+        ["参赛企业", None],
+        [a, ""],
+        ["项目", "姓名"],
+        ["示例项目", "示例人员"],
+        ["参赛企业", None],
+        ["示例人员二", ""],
+        ["示例人员三", ""],
+        ["示例人员四", ""],
+        ["示例乙有限公司", ""],
+    ]
+    found = parse_attachment(_docx(rows, [((0, 0), (0, 1)), ((4, 0), (4, 1))]), "docx")
     assert [e.name for e in found] == [a]
     # 原来的读法照旧用 row.cells（第二行的"序号"照样当序号一列），原来读得出的一字不差
     rows = [["序号", "申报单位", None], [None, "单位名称", "所在地区"], ["1", a, "示例市"]]
