@@ -30,6 +30,26 @@ function noticeText(notice) {
   return String(notice || '').trim().replace(LABEL_HEAD, '');
 }
 
+// "已核对"一栏的说明按实际核对到的项写（12/08 走查：只核对到截止日期时也写"截止日期、支持方式已对照原文核对"，
+// 下面"正文里没找到"又列着支持方式）。后台核对项的 type：时间 = 截止日期，支持 = 支持方式
+const VERIFIED_NAMES = [['时间', '截止日期'], ['支持', '支持方式']];
+function verifiedNote(verified) {
+  const types = verified.map((item) => item && item.type);
+  const names = VERIFIED_NAMES.filter(([type]) => types.includes(type)).map(([, name]) => name);
+  return names.length ? `${names.join('、')}已对照原文核对。` : '下面的内容已对照原文核对。';
+}
+
+// 核对过的时间只写到分：后台给的带秒（如 16:00:00），其余样子原样显示
+function clock(time) {
+  const text = String(time || '').trim();
+  const m = /^(\d{2}):(\d{2})(?::\d{2}(?:\.\d+)?)?$/.exec(text);
+  return m ? `${m[1]}:${m[2]}` : text;
+}
+
+// 后台去掉了和原文对不上或重复的摘录时给 warning。这里只看有没有，文字由小程序写：原来直接显示后台的
+// "部分内容未通过校验"，看不出是哪部分、其余还能不能信（12/08 走查）；后台的结果会缓存，旧结果里也还是那句
+const DROPPED_TEXT = '另有几句 AI 摘录和原文对不上或重复，已去掉。';
+
 // 结果页（10/17 创始人试用后精简）：同一句原文只出现一次，标出它同时属于哪几类；
 // 只剩重复句的类别写"和「X」是同一句原文"；没摘到的类别合成一行（missingText），不再各占一张卡
 function resultView(result = {}) {
@@ -64,11 +84,12 @@ function resultView(result = {}) {
   });
   sections.forEach((section) => section.items.forEach((item) => { item.alsoInText = item.alsoIn.join('、'); }));
   return {
-    notice: result.notice || '', noticeText: noticeText(result.notice), refusal: result.refusal || '', warning: result.warning || '',
+    notice: result.notice || '', noticeText: noticeText(result.notice), refusal: result.refusal || '', warning: result.warning ? DROPPED_TEXT : '',
     attachmentNotice: result.attachment_notice || '', disclosure: disclosureLine(result.disclosure),
     verified: (result.verified || []).map((item, index) => Object.assign({}, item, {
-      key: index, displayValue: [item.kind, item.value, item.time].filter(Boolean).join(' '),
+      key: index, displayValue: [item.kind, item.value, clock(item.time)].filter(Boolean).join(' '),
     })),
+    verifiedNote: verifiedNote(result.verified || []),
     sections: sections.filter((section) => !section.missing),
     missingText: sections.filter((section) => section.missing).map((section) => section.title).join('、'),
   };

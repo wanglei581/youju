@@ -115,7 +115,7 @@ test('两节结果保留原句、段落、核对值和公示，空 company 提�
   assert.equal(result.sections[1].items[0].company[0].key, 'rd');
   assert.equal(result.sections[1].items[0].refs[0].pid, 'P023');
   assert.equal(result.verified[0].displayValue, '人工核对值 17:00');
-  assert.equal(result.notice, '原文提示'); assert.equal(result.warning, '警示'); assert.equal(result.attachmentNotice, '附件');
+  assert.equal(result.notice, '原文提示'); assert.equal(result.warning, '另有几句 AI 摘录和原文对不上或重复，已去掉。'); assert.equal(result.attachmentNotice, '附件');
   assert.equal(result.disclosure, '模型：模型｜备案号：编号');
   assert.deepEqual(clause.resultView({ refusal: '拒答' }).sections, []);
 });
@@ -235,7 +235,7 @@ test('结果页渲染两节卡片、原句、企业自述、核对和底部信�
   page.onLoad({ taskId: 7 }); page.onShow(); await flush();
   const output = render(read('pages/advisor-clause/index.wxml'), page.data);
   for (const value of ['固定原文提示', '通知标题', '已核对', '核对原句', '申报对象', '申报条件', '通知要求', '企业自述',
-    '请自行对照原文', '营业收入：企业自述已过期清除', '请你自己对照判断', '这句摘错了', '看原文', '警示原文', '附件原文', '模型：模型名称｜备案号：备案编号', '投诉举报']) assert.ok(output.includes(value), value);
+    '请自行对照原文', '营业收入：企业自述已过期清除', '请你自己对照判断', '这句摘错了', '看原文', '另有几句 AI 摘录和原文对不上或重复，已去掉。', '附件原文', '模型：模型名称｜备案号：备案编号', '投诉举报']) assert.ok(output.includes(value), value);
   // 10/17：原文页没有段落编号，结果里不再显示"段落 P001"；附件提醒放在两节前面
   assert.doesNotMatch(output, /段落 P0/);
   assert.ok(output.indexOf('附件原文') < output.indexOf('申报对象'));
