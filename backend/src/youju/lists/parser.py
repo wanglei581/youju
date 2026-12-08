@@ -3,7 +3,7 @@
 import io
 import re
 import zipfile
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 
 import xlrd
@@ -137,8 +137,9 @@ class _TableBudget:
     text_chars: int = 0
     raw_cells: int = 0
     raw_rows: int = 0
-    # 按原来的读法看过的表（_main_entries 记下），整份文件一条也没读出时第二遍再看（_second_pass）；
-    # 连在一起读的（PDF 各页的表）带着每张表第一行的行号
+    # 按原来的读法看过的表（_main_entries 记下），整份文件一条也没读出时第二遍再看（_second_pass；
+    # 网页表格换成展开了合并的格的行，见 _expanded_tables）；连在一起读的（PDF 各页的表）带着每张表
+    # 第一行的行号
     tables: list[tuple[list[list[object]], frozenset[int]]] = field(default_factory=list)
 
     def read(
@@ -363,11 +364,11 @@ def _section_row(
     indices: tuple[int, int | None, int | None, int | None],
     following: list[list[object]],
 ) -> bool:
-    """第二遍：分节行——整行只有一段字（"参赛企业""一、参赛企业"），别的格空着、只是分节编号（"一、"）
-    或家数（"共2家"），或者和这段字一样（合并成一格的，Word 里读出来每格都是这几个字）。这段字在
-    当前名称列上的就是；不在的（xlsx、PDF 合并的格字只在第一格，网页合并的格只剩一格；名称列上写的
-    是家数），下面几行在当前名称列上还有机构名称（_supported）才是，不然可能是只有一格表头的新表。
-    不是表头：原来的表头（信用代码、地区、序号列）照旧用，"读出过企业"也不变。"""
+    """第二遍：分节行——整行只有一段字（"参赛企业""一、参赛企业"），别的格空着、只是分节编号
+    （"一、"）或家数（"共2家"），或者和这段字一样（合并成一格的，Word 里读出来每格都是这几个字）。
+    这段字在当前名称列上的就是；不在的（xlsx、PDF 和展开了的网页表格，合并的格字只在第一格；名称
+    列上写的是家数），下面几行在当前名称列上还有机构名称（_supported）才是，不然可能是只有一格表头
+    的新表。不是表头：原来的表头（信用代码、地区、序号列）照旧用，"读出过企业"也不变。"""
     texts = {
         cell
         for cell in cells
@@ -468,26 +469,14 @@ def _sequence_header(headers: list[str]) -> bool:
 
 def _foreign_word(cell: str) -> bool:
     """第二遍：别的表才有的表头字——去掉括号里的说明、末尾的标记以后在 _FOREIGN_HEADERS 里，或是以
-    "姓名"结尾的短格（"专家姓名""项目负责人姓名"：8 个字以内、中间没有标点，备注"注：核对负责人
-    姓名。"这种句子不算）。"""
+    "姓名"结尾的表头格（"专家姓名""企业法定代表人姓名"：和第二遍的表头格一样不超过
+    _SECOND_HEADER_CHARS 个字，中间没有标点；备注"注：核对负责人姓名。"这种句子不算）。"""
     bare = _bare_header(cell)
     return bare in _FOREIGN_HEADERS or (
-        len(bare) <= 8 and bare.endswith("姓名") and all(_word_char(char) for char in bare)
+        len(bare) <= _SECOND_HEADER_CHARS
+        and bare.endswith("姓名")
+        and all(_word_char(char) for char in bare)
     )
-
-
-def _shifted(cells: list[str], following: list[list[object]]) -> bool:
-    """第二遍：网页表头用了跨行的格（rowspan，"序号""承担单位"跨两行，"联系人"下面分"姓名"
-    "电话"）时，第二行只写了没跨行的那几格，读网页表格不展开合并的格，整行往前挪了：下面几行里
-    有一行有字的格数比它多（只看第一行的话，第一行是合并成一格的"第一批"、或末尾几格空着时认不
-    出）。xlsx、PDF 合并的格读出来是空的，Word 是重复的字，格数都一样。"""
-    width = _width(cells)
-    return any(width < _width([_cell(value) for value in row]) for row in following)
-
-
-def _width(cells: list[str]) -> int:
-    """到最后一个有字的格为止的格数。"""
-    return max((i + 1 for i, cell in enumerate(cells) if cell), default=0)
 
 
 def _foreign_header(headers: list[str]) -> bool:
@@ -575,9 +564,9 @@ def _rule_entries(
     （_second_header_index）。有第二遍名称列、又有一格就是"序号"的行是拿得准的表头，直接当新表头。
     没有第二遍名称列、带"序号"格的行是别的表的表头（个人名单、推荐汇总表等，第一张表也一样），
     后面先不读（stopped）；带"姓名""所在单位""专家姓名"这类格（_foreign_word）的也是，当前表头下
-    的数据行（_data_row，类别一列写着"主管部门"）和紧跟在当前表头下面、名称列上空着或整行往前挪了
-    的行（两行的表头，"项目负责人"下面分"姓名""职称"；网页跨行的表头见 _shifted）除外。别的像表头
-    的行：
+    的数据行（_data_row，类别一列写着"主管部门"）和紧跟在当前表头下面、名称列上空着的行（两行的
+    表头，"项目负责人"下面分"姓名""职称"；网页表格合并的格先展开了，见 _expanded_rows）除外。
+    别的像表头的行：
     - 和当前表头一模一样（分页、分批的表重复的表头）：照旧按它读；
     - 只有一格有字、前面空着（_fragment，上一页没完的一行）：不是表头。紧跟在让后面先不读的那行
       表头下面的（两行的表头，第二行只有一格）、还没有表头时下面几行在它这一列上有机构名称的
@@ -626,12 +615,7 @@ def _rule_entries(
                     and not stopped
                     and not (indices is not None and _data_row(cells, indices))
                     and not (
-                        indices is not None
-                        and previous == header_row
-                        and (
-                            not _name(cells, indices)
-                            or _shifted(cells, rows[number + 1 : number + 1 + _SUPPORT_ROWS])
-                        )
+                        indices is not None and previous == header_row and not _name(cells, indices)
                     )
                 ):
                     # 别的表的表头：后面先不读，不能接着用前面的表头读
@@ -739,12 +723,72 @@ def parse_html_tables(
     root = html.fromstring(text)
     entries: list[ParsedEntry] = []
     budget = _TableBudget()
-    for table in root.xpath("//table[not(ancestor::table)]"):
+    tables = root.xpath("//table[not(ancestor::table)]")
+    for table in tables:
         rows = (
             [cell.text_content() for cell in tr.xpath("./th|./td")] for tr in table.xpath(".//tr")
         )
         entries.extend(parse_table_rows(rows, pick_name_column, _budget=budget))
-    return _unique(entries or _second_pass(budget))
+    if entries:
+        return _unique(entries)
+    budget.tables = _expanded_tables(tables, budget.tables)
+    return _unique(_second_pass(budget))
+
+
+def _expanded_tables(
+    tables: list[html.HtmlElement], read: list[tuple[list[list[object]], frozenset[int]]]
+) -> list[tuple[list[list[object]], frozenset[int]]]:
+    """第二遍读网页用的表：合并的格展开了（_expanded_rows），和 xlsx、PDF 读出来的一样，各列才对得
+    上表头——不展开时，表头跨两行的第二行、跨几行的"地市"格下面那几行整行往前挪，会把右边一列的
+    合作单位记成上榜。原来的读法照旧用没展开的行，原来读得出的一字不差。表里套着表的不展开（里面
+    那张表的行也算在外面这张表里），用原来读的；展开以后超了预算的（跨很多列的格）整份都用原来
+    读的。"""
+    pairs = list(zip(tables, read, strict=True))
+    budget = _TableBudget()
+    try:
+        return [
+            (old if table.xpath(".//table") else budget.read(_expanded_rows(table)), starts)
+            for table, (old, starts) in pairs
+        ]
+    except ValueError:
+        return read
+
+
+def _expanded_rows(table: html.HtmlElement) -> Iterator[list[str]]:
+    """网页表格的各行，合并的格展开：跨几列（colspan）的格右边补空格，跨几行（rowspan）的格在下面
+    几行的同一列补空格（rowspan="0" 和浏览器一样跨到最后）。"""
+    below: dict[int, int] = {}  # 列号 → 上面跨行的格还要往下占几行
+    for tr in table.xpath(".//tr"):
+        row: list[str] = []
+        for cell in tr.xpath("./th|./td"):
+            _pad(row, below, len(row))
+            down = _span(cell.get("rowspan")) or _MAX_ROWS
+            # 跨的列数封顶：再多一行也超过 _MAX_COLUMNS 格，读的时候（_TableBudget.read）就超了预算
+            for k in range(min(_span(cell.get("colspan")) or 1, _MAX_COLUMNS + 1)):
+                if down > 1:
+                    below[len(row)] = down - 1
+                row.append("" if k else cell.text_content())
+        _pad(row, below, max(below, default=-1) + 1)
+        yield row
+
+
+def _pad(row: list[str], below: dict[int, int], end: int) -> None:
+    """row 后面补空格：补到 end 列，再接着补上面跨行的格占着的列（补一格，那个格就少占一行）。"""
+    while len(row) < end or len(row) in below:
+        left = below.pop(len(row), 0)
+        if left > 1:
+            below[len(row)] = left - 1
+        row.append("")
+
+
+_SPAN = re.compile(r"\s*([0-9]{1,6})")
+
+
+def _span(value: str | None) -> int:
+    """合并的格跨几行、几列（rowspan、colspan）：和浏览器一样取开头的数字（"2abc"按 2）；没写、不是
+    数字的按 1。0 由调用的地方处理。"""
+    match = _SPAN.match(value or "")
+    return int(match.group(1)) if match else 1
 
 
 def _check_zip(data: bytes) -> None:

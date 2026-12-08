@@ -672,8 +672,9 @@ def test_second_pass_generic_category_names() -> None:
         ["1", "民营企业", "示例甲科技有限公司", "91330ABCDEFGHJKLMD"],
     ]
     assert _names(category) == []
-    # 泛称只认 8 个字以内的，更长的以"企业""机构"结尾的照收（独立审阅 12/08 第八轮补的例子）
-    for name in ("示例市某某质量检验检测机构", "示例市某某贸易合伙企业"):
+    # 泛称只认 8 个字以内的，9 个字起以"企业""机构"结尾的照收（独立审阅 12/08 第八轮、合规审阅
+    # 第十一轮补的例子）
+    for name in ("示例市某某合伙企业", "示例市某某质量检验检测机构", "示例市某某贸易合伙企业"):
         assert _names([["序号", "承担单位"], ["1", name]]) == [name]
 
 
@@ -841,9 +842,10 @@ def test_second_pass_expert_list_after_the_list() -> None:
 
 
 def test_second_pass_web_header_spanning_two_rows() -> None:
-    """网页表头"序号""承担单位"跨两行、"联系人"下面分"姓名""电话"：读网页表格不展开合并的格，第二行
-    往前挪成"姓名|电话"、名称列上有字。格数比下面的数据行少，是表头的第二行，不让整表不读（正确性
-    审阅 12/08 第十轮）；格数一样的照旧当别的表的表头。"""
+    """网页表头"序号""承担单位"跨两行、"联系人"下面分"姓名""电话"：第二遍读网页时先展开合并的格
+    （_expanded_rows），第二行成了"||姓名|电话"、名称列上空着，是表头的第二行，照读（正确性审阅
+    12/08 第十轮）。原来不展开、按格数认第二行，一组跨列的格在名称列前面时会把负责人的单位记成上榜，
+    数据行末尾空着时整表不读（两位独立审阅第十一轮），改成展开。"""
     page = (
         '<table><tr><td rowspan="2">序号</td><td rowspan="2">承担单位</td>'
         '<td colspan="2">联系人</td></tr><tr><td>姓名</td><td>电话</td></tr>'
@@ -854,25 +856,125 @@ def test_second_pass_web_header_spanning_two_rows() -> None:
         "示例甲科技有限公司",
         "示例乙科技有限公司",
     ]
-    # 表头下面先是合并成一格的"第一批"、或第一行数据末尾几格空着：看下面几行里有没有更宽的
-    # （agy 审阅 12/08 第十一轮）
+    # 表头下面先是合并成一格的"第一批"，或数据行末尾几格空着（agy 审阅 12/08 第十一轮、正确性审阅
+    # 第十一轮）
     head = page.split("<tr><td>1</td>")[0]
-    second = (
-        "<tr><td>2</td><td>示例乙科技有限公司</td><td>示例人员</td><td>示例号码</td></tr></table>"
-    )
-    for first in (
-        '<tr><td colspan="4">第一批</td></tr>'
-        "<tr><td>1</td><td>示例甲科技有限公司</td><td>示例人员</td><td>示例号码</td></tr>",
-        "<tr><td>1</td><td>示例甲科技有限公司</td><td></td><td></td></tr>",
+    full = "<tr><td>{}</td><td>示例{}科技有限公司</td><td>示例人员</td><td>示例号码</td></tr>"
+    blank = "<tr><td>{}</td><td>示例{}科技有限公司</td><td></td><td></td></tr>"
+    for body, names in (
+        (
+            '<tr><td colspan="4">第一批</td></tr>' + full.format(1, "甲") + full.format(2, "乙"),
+            ["示例甲科技有限公司", "示例乙科技有限公司"],
+        ),
+        (
+            blank.format(1, "甲") + full.format(2, "乙"),
+            ["示例甲科技有限公司", "示例乙科技有限公司"],
+        ),
+        (
+            blank.format(1, "甲") + blank.format(2, "乙") + blank.format(3, "丙"),
+            ["示例甲科技有限公司", "示例乙科技有限公司", "示例丙科技有限公司"],
+        ),
     ):
-        assert [e.name for e in parser.parse_html_tables(head + first + second)] == [
-            "示例甲科技有限公司",
-            "示例乙科技有限公司",
-        ]
+        assert [e.name for e in parser.parse_html_tables(head + body + "</table>")] == names
+    # 一组跨列的格在名称列前面（"负责人"下面分"姓名""所在单位""职称"）：展开以后名称列对得上，
+    # 不把负责人的单位记成上榜，承担单位也不漏（两位独立审阅 12/08 第十一轮）
+    group = (
+        '<table><tr><td rowspan="2">序号</td><td colspan="3">负责人</td>'
+        '<td rowspan="2">承担单位</td></tr><tr><td>姓名</td><td>所在单位</td><td>职称</td></tr>'
+        "<tr><td>1</td><td>示例人员</td><td>示例丙大学</td><td>教授</td><td>示例甲科技有限公司</td></tr>"
+        "<tr><td>2</td><td>示例人员</td><td>示例丁大学</td><td>教授</td><td>示例乙有限公司</td></tr>"
+        "</table>"
+    )
+    assert [e.name for e in parser.parse_html_tables(group)] == [
+        "示例甲科技有限公司",
+        "示例乙有限公司",
+    ]
+    two_groups = (
+        '<table><tr><td rowspan="2">序号</td><td colspan="2">负责人</td>'
+        '<td rowspan="2">承担单位</td><td colspan="2">联系人</td></tr>'
+        "<tr><td>姓名</td><td>工作单位</td><td>姓名</td><td>电话</td></tr>"
+        "<tr><td>1</td><td>示例人员</td><td>示例丙大学</td><td>示例甲科技有限公司</td>"
+        "<td>示例人员</td><td>示例号码</td></tr></table>"
+    )
+    assert [e.name for e in parser.parse_html_tables(two_groups)] == ["示例甲科技有限公司"]
     assert _names([["承担单位", "类别"], ["姓名", "职称"], ["示例甲科技有限公司", "企业"]]) == []
-    # 数据行末尾的空格子不算格数：紧跟着别的表的表头"姓名|所在单位"照旧停，不把人的单位记成上榜
-    rows = [["序号", "承担单位", "类别"], ["姓名", "所在单位"], ["示例人员", "示例丙大学", "", ""]]
-    assert _names(rows) == []
+    # 不是网页的表照旧：紧跟着的"姓名|所在单位"名称列上有字，是别的表的表头，后面先不读，不把人的
+    # 单位记成上榜（正确性审阅 12/08 第十一轮：按格数认第二行时这里读错）
+    for person in (["示例人员", "示例丙大学", "教授"], ["示例人员", "示例丙大学", "", ""]):
+        assert _names([["序号", "承担单位", "类别"], ["姓名", "所在单位"], person]) == []
+
+
+def test_second_pass_web_merged_cells_in_data_rows(monkeypatch) -> None:
+    """网页数据行里跨几行的格（"地市"一列合并）：第二遍展开以后每组第 2 行起名称列也对得上，不把
+    右边一列的合作单位记成上榜（合规审阅 12/08 第十一轮）。原来的读法照旧用没展开的行，原来读得出的
+    一字不差。"""
+    # 合并的格字只在第一格，别的补空格（和 xlsx、PDF 读出来的一样，跨行的名称不会读成两条）
+    table = parser.html.fromstring(
+        '<table><tr><td colspan="2">甲</td><td rowspan="2">乙</td></tr><tr><td>丙</td></tr></table>'
+    )
+    assert list(parser._expanded_rows(table)) == [["甲", "", "乙"], ["丙", "", ""]]
+    merged = (
+        "<table><tr><td>地市</td><td>序号</td><td>{}</td><td>合作单位</td></tr>"
+        '<tr><td rowspan="2">示例市</td><td>1</td><td>示例甲科技有限公司</td><td>示例丙大学</td></tr>'
+        "<tr><td>2</td><td>示例乙有限公司</td><td>示例丁大学</td></tr></table>"
+    )
+    assert [e.name for e in parser.parse_html_tables(merged.format("承担单位"))] == [
+        "示例甲科技有限公司",
+        "示例乙有限公司",
+    ]
+    # 原来的读法（"单位名称"是原有的表头）读出的和以前一样（第 2 行错了列是原来就有的，另开一件跟进）
+    assert [e.name for e in parser.parse_html_tables(merged.format("单位名称"))] == [
+        "示例甲科技有限公司",
+        "示例丁大学",
+    ]
+    # 跨几行和浏览器一样取开头的数字；"0" 跨到最后；不是数字的按 1（下一行没展开，名称列上空着）
+    short = (
+        "<table><tr><td>地市</td><td>序号</td><td>承担单位</td></tr>"
+        '<tr><td rowspan="{}">示例市</td><td>1</td><td>示例{}科技有限公司</td></tr>'
+        "<tr><td>2</td><td>示例{}有限公司</td></tr></table>"
+    )
+    both = ["示例甲科技有限公司", "示例乙有限公司"]
+    for value, names in ((" 2 ", both), ("2abc", both), ("0", both), ("abc", both[:1])):
+        page = short.format(value, "甲", "乙")
+        assert [e.name for e in parser.parse_html_tables(page)] == names
+    # 末尾少写了格的行：跨行的格那一列照样补上、少占一行，下一行的地区才对得上
+    region = (
+        "<table><tr><td>序号</td><td>承担单位</td><td>备注</td><td>地市</td></tr>"
+        '<tr><td>1</td><td>示例甲科技有限公司</td><td>重点</td><td rowspan="2">示例市</td></tr>'
+        "<tr><td>2</td><td>示例乙有限公司</td></tr>"
+        "<tr><td>3</td><td>示例丙有限公司</td><td>重点</td><td>示例县</td></tr></table>"
+    )
+    assert [(e.name, e.region) for e in parser.parse_html_tables(region)] == [
+        ("示例甲科技有限公司", "示例市"),
+        ("示例乙有限公司", None),
+        ("示例丙有限公司", "示例县"),
+    ]
+    # 表里套着表的不展开：里面那张表的行也算在外面这张表里，外面跨行的格不能补到里面的行上
+    nested = (
+        '<table><tr><td rowspan="2">示例栏目</td><td><table>'
+        "<tr><td>序号</td><td>承担单位</td></tr><tr><td>1</td><td>示例甲科技有限公司</td></tr>"
+        "</table></td></tr><tr><td>其他</td></tr></table>"
+    )
+    assert [e.name for e in parser.parse_html_tables(nested)] == ["示例甲科技有限公司"]
+    # 展开以后超了预算的（一格跨 300 列）：整份用没展开的行读，不报错
+    wide = (
+        '<table><tr><td>序号</td><td>承担单位</td><td colspan="300">备注</td></tr>'
+        "<tr><td>1</td><td>示例甲科技有限公司</td><td>重点</td></tr></table>"
+    )
+    assert [e.name for e in parser.parse_html_tables(wide)] == ["示例甲科技有限公司"]
+    # 展开的行另算预算，整份文件的表合起来算：超了整份用没展开的行
+    two = short.format("2", "甲", "乙") + short.format("2", "丙", "丁")
+    assert [e.name for e in parser.parse_html_tables(two)] == [
+        "示例甲科技有限公司",
+        "示例乙有限公司",
+        "示例丙科技有限公司",
+        "示例丁有限公司",
+    ]
+    monkeypatch.setattr(parser, "_MAX_CELLS", 17)
+    assert [e.name for e in parser.parse_html_tables(two)] == [
+        "示例甲科技有限公司",
+        "示例丙科技有限公司",
+    ]
 
 
 def test_second_pass_person_columns_under_the_header() -> None:
@@ -1032,6 +1134,10 @@ def test_second_pass_section_row_marks_and_counts() -> None:
         ("", "共2家"),
         ("（3家）", ""),
         ("合计：12家", ""),
+        ("", "共2个"),
+        ("", "（3项）"),
+        ("", "共5户"),
+        ("", "共2所"),
     ):
         rows = [
             ["序号", "承担单位", "统一社会信用代码"],
@@ -1104,6 +1210,15 @@ def test_second_pass_two_row_header_columns() -> None:
             ["2", "示例乙有限公司", "示例县"],
         ]
     ) == [("示例甲科技有限公司", None, "1", "示例市"), ("示例乙有限公司", None, "2", "示例县")]
+    # 第二行没写的地区列也用第一行的（合规审阅 12/08 第十一轮补的例子）
+    assert _fields(
+        [
+            ["序号", "项目", "所在地"],
+            ["", "承担单位", ""],
+            ["1", "示例甲科技有限公司", "示例市"],
+            ["2", "示例乙有限公司", "示例县"],
+        ]
+    ) == [("示例甲科技有限公司", None, "1", "示例市"), ("示例乙有限公司", None, "2", "示例县")]
     assert _fields(
         [
             ["序号", "统一社会信用代码", "项目"],
@@ -1148,9 +1263,11 @@ def test_second_pass_first_row_columns_only_right_below() -> None:
 
 
 def test_second_pass_name_words_in_notes() -> None:
-    """以"姓名"结尾的只认 8 个字以内、中间没有标点的短格（"项目联系人员姓名"）：备注"注：负责人
-    姓名。"、长一点的句子不是别的表的表头，后面照读（agy 审阅 12/08 第十轮）。"""
-    for note in ("注：负责人姓名。", "核对项目负责人姓名"):
+    """以"姓名"结尾的格，中间没有标点、不超过 _SECOND_HEADER_CHARS 个字的（和第二遍的表头格一样）
+    是别的表的表头："企业法定代表人姓名"这种长一点的也是，后面先不读，不把人员的单位记成上榜（合规
+    审阅 12/08 第十一轮；原来只认 8 个字以内的）。备注"注：负责人姓名。"、更长的句子不是，后面照读
+    （agy 审阅第十轮）。"""
+    for note in ("注：负责人姓名。", "请各单位核对并填写项目负责人姓名"):
         assert _names(
             [
                 ["承担单位", "类别"],
@@ -1159,15 +1276,16 @@ def test_second_pass_name_words_in_notes() -> None:
                 ["示例乙科技有限公司", "企业"],
             ]
         ) == ["示例甲科技有限公司", "示例乙科技有限公司"]
-    assert _names(
-        [
-            ["承担单位", "类别"],
-            ["示例甲科技有限公司", "企业"],
-            ["项目联系人员姓名", "备注"],
-            ["示例人员", "教授"],
-            ["示例乙科技有限公司", "企业"],
-        ]
-    ) == ["示例甲科技有限公司"]
+    for header in ("项目联系人员姓名", "企业法定代表人姓名", "请各单位核对填写项目负责人姓名"):
+        assert _names(
+            [
+                ["序号", "牵头单位"],
+                ["1", "示例甲科技有限公司"],
+                [header, "单位"],
+                ["示例人员", "示例丙大学"],
+                ["2", "示例乙科技有限公司"],
+            ]
+        ) == ["示例甲科技有限公司"]
 
 
 def test_header_marks_are_stripped_from_the_end() -> None:
@@ -2161,6 +2279,59 @@ def test_throttled_before_is_tried_last(session, http_429) -> None:
     assert fake.calls[3:] == [newer, older]
     assert (report.attachments_fetched, report.attachments_deferred) == (2, 0)
     assert session.query(ListParse).filter_by(source_url=newer).one().status == "ok"
+
+
+def test_other_failures_are_tried_in_the_usual_order(session) -> None:
+    """只有上一次被挡回的放到最后：别的原因没读成的（"抓取失败：http_error"）照原来的顺序先试，不会
+    排到同一网站这一轮回 429 的附件后面、被停站耽误（合规审阅 12/08 第十一轮补的例子）。"""
+    first_page = "https://www.example.gov.cn/art/2026/11/2/art_21.html"
+    first = "https://kjt.example.gov.cn/files/2026-o1.xlsx"
+    second_page = "https://www.example.gov.cn/art/2026/11/2/art_22.html"
+    second = "https://kjt.example.gov.cn/files/2026-o2.xlsx"
+    _notice(session, first_page, first, attachment_record=("failed", "抓取失败：http_error"))
+    _notice(session, second_page, second)
+    fake = FakeFetcher(
+        {
+            first_page: FetchResult(first_page, "ok", final_url=first_page, text="<p>见附件</p>"),
+            first: _ok(first, _PROJECTS),
+            second_page: FetchResult(
+                second_page, "ok", final_url=second_page, text="<p>见附件</p>"
+            ),
+            second: FetchResult(
+                second, "http_error", final_url=second, http_status=429, error="HTTP 429"
+            ),
+        }
+    )
+
+    report = parse_lists(session, fetcher=fake)
+    assert fake.calls == [first_page, first, second_page, second]
+    assert (report.attachments_fetched, report.attachments_deferred) == (2, 0)
+    assert session.query(ListParse).filter_by(source_url=first).one().status == "ok"
+
+
+def test_same_file_in_two_notices_is_tried_for_both(session) -> None:
+    """两份通知挂着同一个附件网址、上一次都被挡回：放到最后再试时两份通知各试一次（记录是各自的），
+    不会只试第一份（合规审阅 12/08 第十一轮补的例子）。"""
+    first_page = "https://www.example.gov.cn/art/2026/11/2/art_23.html"
+    second_page = "https://www.example.gov.cn/art/2026/11/2/art_24.html"
+    same = "https://kjt.example.gov.cn/files/2026-o3.xlsx"
+    for page in (first_page, second_page):
+        _notice(session, page, same, attachment_record=("failed", THROTTLED_REASON))
+    fake = FakeFetcher(
+        {
+            first_page: FetchResult(first_page, "ok", final_url=first_page, text="<p>见附件</p>"),
+            second_page: FetchResult(
+                second_page, "ok", final_url=second_page, text="<p>见附件</p>"
+            ),
+            same: _ok(same, _PROJECTS),
+        }
+    )
+
+    report = parse_lists(session, fetcher=fake)
+    assert fake.calls == [first_page, second_page, same, same]
+    assert (report.attachments_fetched, report.attachments_deferred) == (2, 0)
+    records = session.query(ListParse).filter_by(source_url=same).all()
+    assert [record.status for record in records] == ["ok", "ok"]
 
 
 def test_throttled_file_and_cut_pdf_are_tried_last(session) -> None:
