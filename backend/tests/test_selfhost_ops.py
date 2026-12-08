@@ -3,6 +3,7 @@
 import ast
 import gzip
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -48,7 +49,7 @@ def test_clear_seed_rows_only_on_a_fresh_database(session_factory, db_engine):
 
 def test_uptime_check_alerts_once_and_on_recovery(tmp_path, monkeypatch):
     sent, replies = [], []
-    monkeypatch.setattr("youju.alerts.send_alert", lambda m: sent.append(m))
+    monkeypatch.setattr("youju.alerts.send_alert", lambda m: sent.append(m) or True)
 
     def fake_get(url, **kw):
         reply = replies.pop(0)
@@ -72,6 +73,87 @@ def test_uptime_check_alerts_once_and_on_recovery(tmp_path, monkeypatch):
     assert run() == 0 and len(sent) == 2 and "恢复" in sent[1]
     assert run() == 0 and len(sent) == 2
     assert json.loads(state.read_text()) == {"fails": 0, "alerted": False}
+
+
+def test_uptime_check_resends_an_alert_that_did_not_go_out(tmp_path, monkeypatch, capsys):
+    """提醒没发出去（发送失败、没配告警）不算提醒过：下一次照样发；恢复的消息也一样。"""
+    sent, results, replies = [], [], []
+
+    def fake_send(message):
+        sent.append(message)
+        return results.pop(0)
+
+    def fake_get(url, **kw):
+        reply = replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr("youju.alerts.send_alert", fake_send)
+    monkeypatch.setattr(httpx, "get", fake_get)
+    state = tmp_path / "state.json"
+
+    def run():
+        code = cli.main(["uptime-check", "--url", "https://api.example.com", "--state", str(state)])
+        return code, capsys.readouterr().out, json.loads(state.read_text())
+
+    down = httpx.ConnectError("x")
+    up = httpx.Response(200, json={"status": "ok"})
+    # 不通时只看第一处，通时两处都看
+    replies.extend([down] * 5 + [up, up] + [down] + [up] * 6)
+    results.extend([False, None, True, False, None, True])
+
+    assert run()[0] == 1 and sent == []  # 第一次不通先不提醒
+    code, out, noted = run()
+    assert code == 1 and len(sent) == 1 and "提醒没发出去，下次再发" in out
+    assert noted == {"fails": 2, "alerted": False}
+    code, out, noted = run()  # 没配告警也不算提醒过
+    assert code == 1 and len(sent) == 2 and "连续 3 次" in sent[1]
+    assert "没配置告警，提醒没发（配好以后照常提醒）" in out and noted["alerted"] is False
+    code, out, noted = run()
+    assert code == 1 and len(sent) == 3 and "连续 4 次" in sent[2]
+    assert "下次再发" not in out and noted == {"fails": 4, "alerted": True}
+    assert run()[0] == 1 and len(sent) == 3  # 发出去了：同一次故障不再提醒
+    # 恢复的消息没发出去：留着"已提醒"，下次检查通过时再发；退出码只看服务器通不通
+    code, out, noted = run()
+    assert code == 0 and len(sent) == 4 and "恢复" in sent[3] and "提醒没发出去" in out
+    assert noted == {"fails": 0, "alerted": True}
+    # 补发"恢复了"之前又不通：群里最后看到的就是"不通"，不另发新的"不通"
+    code, out, noted = run()
+    assert code == 1 and len(sent) == 4 and noted == {"fails": 1, "alerted": True}
+    code, out, noted = run()  # 恢复的消息碰上没配告警，也留着下次再发
+    assert code == 0 and len(sent) == 5 and "恢复" in sent[4] and "没配置告警" in out
+    assert noted == {"fails": 0, "alerted": True}
+    code, out, noted = run()
+    assert code == 0 and len(sent) == 6 and "恢复" in sent[5]
+    assert noted == {"fails": 0, "alerted": False}
+    assert run()[0] == 0 and len(sent) == 6 and not replies and not results
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        "null",
+        "[1]",
+        '"x"',
+        '{"fails": "x"}',
+        '{"fails": null, "alerted": "yes"}',
+        '{"fails": 1e999}',
+        '{"fails": -3, "alerted": 1}',
+    ],
+)
+def test_uptime_check_survives_a_broken_state_file(tmp_path, monkeypatch, broken):
+    """状态文件被改坏了：当作没有记录重新数，不崩（崩了的话整次故障都不提醒）。"""
+    monkeypatch.setattr("youju.alerts.send_alert", lambda m: True)
+
+    def fake_get(url, **kw):
+        raise httpx.ConnectError("x")
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    state = tmp_path / "state.json"
+    state.write_text(broken, encoding="utf-8")
+    code = cli.main(["uptime-check", "--url", "https://api.example.com", "--state", str(state)])
+    assert code == 1 and json.loads(state.read_text()) == {"fails": 1, "alerted": False}
 
 
 class FakeOffsite:
@@ -116,6 +198,9 @@ def test_offsite_encrypts_uploads_to_archive_and_prunes(tmp_path):
     fake = FakeOffsite()
     fake.objects["backups/youju-20260901.jsonl.gz.age"] = (b"old", {})
     fake.objects["backups/youju-20261101.jsonl.gz.age"] = (b"recent", {})
+    # 北京时间 11/6 跑：每份正好留满 30 天——10/7 那份到今天满 30 天，删；10/8 那份留着
+    fake.objects["backups/youju-20261007.jsonl.gz.age"] = (b"thirty-days", {})
+    fake.objects["backups/youju-20261008.jsonl.gz.age"] = (b"twenty-nine-days", {})
     seen = []
 
     def encryptor(source, target, recipient):
@@ -131,7 +216,9 @@ def test_offsite_encrypts_uploads_to_archive_and_prunes(tmp_path):
     assert seen == [settings.offsite_age_recipient]
     # 30 天以前的删掉，近的留着
     assert "backups/youju-20260901.jsonl.gz.age" not in fake.objects
-    assert "backups/youju-20261101.jsonl.gz.age" in fake.objects and report.pruned == 1
+    assert "backups/youju-20261007.jsonl.gz.age" not in fake.objects
+    assert "backups/youju-20261008.jsonl.gz.age" in fake.objects
+    assert "backups/youju-20261101.jsonl.gz.age" in fake.objects and report.pruned == 2
 
 
 def test_offsite_refuses_without_config_or_backup(tmp_path):
@@ -275,8 +362,25 @@ def test_windows_package_marks_chinese_names_utf8(tmp_path):
         assert all(name.startswith("local/") for name in names)
         assert any(name.startswith("local/source/docs/数据来源/") for name in names)
         assert all(i.flag_bits & 0x800 for i in z.infolist() if not i.filename.isascii())
-        for wanted in ("setup-wsl.ps1", "setup-wsl.sh", "setup.ps1", "docker-compose.yml"):
+        for wanted in (
+            "setup-wsl.ps1",
+            "setup-wsl.sh",
+            "setup.ps1",
+            "docker-compose.yml",
+            "set-secret.sh",
+            "set-config.sh",
+        ):
             assert f"local/{wanted}" in names, wanted
+        # 镜像里带完整提交号：电脑导出的公开快照靠它记代码版本（tools/team/fresh-test-db.sh）
+        build = json.loads(z.read("local/source/backend/src/youju/_build.json"))
+        head = subprocess.run(
+            ["git", "-C", str(SELFHOST), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        assert build == {"revision": head}
+        assert z.read("local/source/VERSION").decode().strip() == head[:8]
 
 
 def _alembic_head():
@@ -371,6 +475,15 @@ def test_shared_server_compose_stays_small_and_local():
     assert (
         "${YOUJU_CRONTAB:-/app/backend/deploy/selfhost/shared/crontab.idle}" in services["worker"]
     )
+    # 数据库账号按最小权限分开：root 和 youju 的口令只经 mysql-root.env 给 MySQL 容器；接口、worker 各读
+    # 共用的 .env 和自己的库账号；compose 里不再从 .env 取任何连库口令
+    assert "\n    env_file: mysql-root.env\n" in services["mysql"]
+    assert "\n    env_file: [.env, db-api.env]\n" in services["api"]
+    assert "\n    env_file: [.env, db-worker.env]\n" in services["worker"]
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    assert "MYSQL_ROOT_PASSWORD" not in code.replace("$$MYSQL_ROOT_PASSWORD", "")  # 只剩健康检查
+    assert "MYSQL_PASSWORD" not in code and "YOUJU_DATABASE_URL" not in code
+    assert "\n  env_file: .env\n" in text.split("\nservices:\n")[0]
 
 
 def test_shared_server_nginx_site_only_forwards_app_paths():
@@ -519,10 +632,15 @@ def test_shared_server_env_passes_startup_checks(monkeypatch):
         assert "$" not in value, line
         env[key] = value
     assert env["YOUJU_WX_API_BASE"] == "http://127.0.0.1:9"
+    # 接口、worker 共用的 .env 里没有任何连库口令：各自的连接串在 db-api.env、db-worker.env（compose 再给）
+    for name in ("MYSQL_ROOT_PASSWORD", "MYSQL_PASSWORD", "YOUJU_DATABASE_URL"):
+        assert name not in env, name
     for key, value in env.items():
         monkeypatch.setenv(key, value)
-    for role in ("api", "admin"):
+    for role, user in (("api", "youju_api"), ("admin", "youju_worker")):
         monkeypatch.setenv("YOUJU_ROLE", role)
+        url = f"mysql+pymysql://{user}:{'a' * 48}@mysql:3306/youju?charset=utf8mb4"
+        monkeypatch.setenv("YOUJU_DATABASE_URL", url)
         settings = Settings(_env_file=None)
         assert (settings.hosting, settings.role, settings.public_replica) == ("self", role, True)
 
@@ -551,6 +669,20 @@ def test_server_package_structure(tmp_path):
         assert not any(name.endswith(".env") for name in members)
 
 
+def test_server_mysql_configs_turn_binlog_and_query_logs_off():
+    """服务器（共用、单独两种）的 MySQL：binlog 关掉（没在用：不做主从、没有按时刻恢复），慢查询日志、
+    通用查询日志写明关着；本机电脑那份只有公开数据，不在这里管。"""
+    for path in (SHARED / "mysql.cnf", SELFHOST / "server" / "mysql.cnf"):
+        lines = [
+            line.strip()
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        assert "disable_log_bin" in lines, path
+        assert "slow_query_log = OFF" in lines and "general_log = OFF" in lines, path
+        assert not any(line.startswith(("log_bin", "log-bin", "binlog_")) for line in lines), path
+
+
 def test_offsite_pull_keeps_a_ciphertext_copy_locally(tmp_path):
     """本机每天把异地最新的加密备份下一份（已经有就不下），删掉过期的。"""
     settings = offsite_settings(tmp_path)
@@ -562,6 +694,9 @@ def test_offsite_pull_keeps_a_ciphertext_copy_locally(tmp_path):
     old_local = tmp_path / "store" / "offsite-backups"
     old_local.mkdir(parents=True)
     (old_local / "youju-20260901.jsonl.gz.age").write_bytes(b"expired")
+    # 北京时间 11/6 跑：10/7 那份满 30 天，删；10/8 那份留着
+    (old_local / "youju-20261007.jsonl.gz.age").write_bytes(b"thirty-days")
+    (old_local / "youju-20261008.jsonl.gz.age").write_bytes(b"twenty-nine-days")
     seen = []
 
     def handle(request):
@@ -574,7 +709,9 @@ def test_offsite_pull_keeps_a_ciphertext_copy_locally(tmp_path):
     )
     assert report.target == "offsite-backups/youju-20261105.jsonl.gz.age"
     assert (old_local / "youju-20261105.jsonl.gz.age").read_bytes() == b"new-cipher"
-    assert not (old_local / "youju-20260901.jsonl.gz.age").exists() and report.pruned == 1
+    assert not (old_local / "youju-20260901.jsonl.gz.age").exists()
+    assert not (old_local / "youju-20261007.jsonl.gz.age").exists()
+    assert (old_local / "youju-20261008.jsonl.gz.age").exists() and report.pruned == 2
     # 再跑一次：已经有了，不再下载
     again = offsite.pull(
         settings, now=datetime(2026, 11, 5, 23, tzinfo=UTC), backend=fake, http=http
@@ -594,3 +731,76 @@ def test_local_only_mode_skips_sync_and_offsite_pull(monkeypatch, capsys):
         assert "跳过推送" in out and "跳过" in out
     finally:
         get_settings.cache_clear()
+
+
+def test_manifest_url_check_ignores_locale():
+    """清单链接的格式检查在 C 语言环境里比。11/12 导出窗口：OrcaTerm 的 root 是 LANG=en_US.UTF-8，
+    bash 按排序规则解释 [!-~]，字母不在范围里，合法链接被判成"清单链接不对"。"""
+    sh = (SHARED / "youju-shared.sh").read_text(encoding="utf-8")
+    fn = re.search(r"^manifest_url_ok\(\) \(\n.*?\n\)\n", sh, re.S | re.M)
+    assert fn, "manifest_url_ok 要是一个在子 shell 里跑的函数（LC_ALL 不影响外面）"
+    assert "\n  LC_ALL=C\n" in fn.group(0)
+    assert 'manifest_url_ok "$url"' in sh
+    if not shutil.which("bash"):
+        pytest.skip("没有 bash")
+    good = (
+        "https://7072-prod-x-1.tcb.qcloud.la/exports/manifest-20261112152810.json"
+        "?sign=0123456789abcdef&t=1700000000"
+    )
+
+    def run(script: str, url: str, lang: str) -> int:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("LC_")}
+        env["LANG"] = lang
+        return subprocess.run(
+            ["bash", "-c", script, "t", url], env=env, capture_output=True
+        ).returncode
+
+    # 对照：不加 LC_ALL=C 的老写法在这台机器上确实判错，才说明复现得了；复现不了（没装这个语言环境，
+    # 或者不是 glibc，比如 macOS）的话测试就证明不了什么：CI 上算失败（该装语言环境了），本机跳过
+    old = fn.group(0).replace("\n  LC_ALL=C\n", "\n")
+    if run(old + 'manifest_url_ok "$1"', good, "en_US.UTF-8") == 0:
+        if os.environ.get("CI"):
+            pytest.fail("CI 上复现不了 en_US.UTF-8 下的老问题：先在工作流里装好这个语言环境")
+        pytest.skip("这台机器复现不了 en_US.UTF-8 下的老问题（没有这个语言环境或不是 glibc）")
+    cases = [
+        (good, 0),
+        ("https://youju-backup-1250000000.cos.ap-shanghai.myqcloud.com/exports/m.json?q=1", 0),
+        ("http://x.tcb.qcloud.la/a", 1),
+        ("https://evil.example.com/a", 1),
+        ("https://x.tcb.qcloud.la/a b", 1),
+        ("https://x.tcb.qcloud.la/a\tb", 1),
+        ("", 1),
+    ]
+    for lang in ("en_US.UTF-8", "C.UTF-8"):
+        for url, code in cases:
+            assert run(fn.group(0) + 'manifest_url_ok "$1"', url, lang) == code, (lang, url)
+
+
+def test_pasted_manifest_url_only_trims_the_ends():
+    """粘贴的链接只去掉首尾的空白和回车；中间带回车、空白的原样留着、判不对，不会悄悄拼成另一条链接
+    （Codex 确认轮）。"""
+    sh = (SHARED / "youju-shared.sh").read_text(encoding="utf-8")
+    trim = re.search(r"^trim_pasted\(\) \{.*\}\n", sh, re.M)
+    check = re.search(r"^manifest_url_ok\(\) \(\n.*?\n\)\n", sh, re.S | re.M)
+    assert trim and check
+    assert 'url=$(trim_pasted "$url")' in sh and "tr -d '\\r'" not in sh
+    if not shutil.which("bash"):
+        pytest.skip("没有 bash")
+    script = (
+        trim.group(0)
+        + check.group(0)
+        + 'u=$(trim_pasted "$1"); manifest_url_ok "$u" && printf %s "$u"'
+    )
+    url = "https://x.tcb.qcloud.la/exports/m.json?sign=ab&t=1"
+    for raw, want in [
+        (f"  {url}\r", url),
+        (f"\t{url} \r\r", url),
+        (f"{url}\n", url),
+        ("https://x.tcb.qcloud.la/exports/m.json?si\rgn=ab", None),
+        ("https://x.tcb.qcloud.la/exports/m.json ?sign=ab", None),
+    ]:
+        done = subprocess.run(["bash", "-c", script, "t", raw], capture_output=True, text=True)
+        if want is None:
+            assert done.returncode == 1 and done.stdout == "", repr(raw)
+        else:
+            assert done.returncode == 0 and done.stdout == want, repr(raw)

@@ -55,14 +55,14 @@ HEADERS = (
     "未核项",
 )
 NOTICE = (
-    f"本文件由第三方整理，非政府平台；“{DEADLINE_HEADER}”列只列人工核对通过的记录，"
+    f"本文件由第三方整理，非政府平台；“{DEADLINE_HEADER}”列只列核对通过的记录，"
     "请以发文机关原文为准；发布阶段仅按标题用词标注。"
-    "“日期角色”是人工核对时确认的截止类型；“支持方式”只写申报通知里人工核对通过的；"
-    "“未核项”列出这一行还没有人工核对的字段，请对照原文。"
+    "“日期角色”是核对时确认的截止类型；“支持方式”只写申报通知里核对通过的；"
+    "“未核项”列出这一行还没有核对的字段，请对照原文。"
 )
 EXCERPT_NOTICE = (
-    f"“{DEADLINE_HEADER}”列中标“原文摘录”的日期是机器从原文摘出、未经人工核对的，请以原文为准。"
-    "原文摘录的“日期角色”也标有“（原文摘录）”，未经人工核对。"
+    f"“{DEADLINE_HEADER}”列中标“原文摘录”的日期是机器从原文摘出、未经核对的，请以原文为准。"
+    "原文摘录的“日期角色”也标有“（原文摘录）”，未经核对。"
 )
 
 
@@ -71,17 +71,17 @@ def _notice(excerpts: bool) -> str:
         return NOTICE
     return (
         NOTICE.replace(
-            f"“{DEADLINE_HEADER}”列只列人工核对通过的记录，",
-            f"“{DEADLINE_HEADER}”列包含人工核对过的和原文摘录的，",
+            f"“{DEADLINE_HEADER}”列只列核对通过的记录，",
+            f"“{DEADLINE_HEADER}”列包含核对过的和原文摘录的，",
         ).replace(
-            "“日期角色”是人工核对时确认的截止类型；",
+            "“日期角色”是核对时确认的截止类型；",
             "“日期角色”标明截止类型，原文摘录的行另有标记；",
         )
         + EXCERPT_NOTICE
     )
 
 
-# 日期角色：没有人工核对过的截止时固定写这句，不写任何日期（未核对的候选日期不进导出文件）
+# 日期角色：没有核对过的截止时固定写这句，不写任何日期（未核对的候选日期不进导出文件）
 ROLE_SEE_ORIGINAL = "截止时间见原文"
 
 
@@ -146,7 +146,7 @@ def _unchecked(
     support_approved: bool,
     support_pending: bool,
 ) -> list[str]:
-    """这一行还没有人工核对的关键字段（固定顺序）。只看核对状态，不按正文或标题推断。
+    """这一行还没有核对的关键字段（固定顺序）。只看核对状态，不按正文或标题推断。
 
     - 截止日期（以原文为准）：没有核对过的截止；已有核对过的、
       但还有待核对的候选时写"其他截止日期（以原文为准）"（可能还有别的截止没核对）
@@ -339,7 +339,7 @@ def _items(session: Session, raw_ids: list[str], excerpts: bool = False) -> list
         # 截止原句和页面一样走显示层：网址、号码、邮箱不露（11/2 复测，D-112）
         excerpt_quote = "\n".join(
             dict.fromkeys(
-                v1.display_text(d.verification_quote or d.evidence)
+                v1.shown_quote(d.verification_quote or d.evidence)
                 for d in [*approved, *changed]
                 if d.verification_quote or d.evidence
             )
@@ -355,7 +355,7 @@ def _items(session: Session, raw_ids: list[str], excerpts: bool = False) -> list
                     + ("（原文摘录）" if due.source == "excerpt" else "")
                 ]
                 roles = [due.kind + ("（原文摘录）" if due.source == "excerpt" else "")]
-                excerpt_quote = v1.display_text(due.quote) if due.quote else ""
+                excerpt_quote = v1.shown_quote(due.quote) if due.quote else ""
             elif excerpt_views.get(master):
                 notes = ["截止未核对，以原文为准"]
                 roles = ["截止未核对"]

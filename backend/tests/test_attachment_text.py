@@ -1711,8 +1711,9 @@ def test_mask_numbers_next_to_other_numbers_and_wider_account_labels() -> None:
         "20251010 138 1234 5678": "20251010 [手机号已脱敏]",
         "电话：0571-87654321 138 1234 5678": "电话：[电话已脱敏] [手机号已脱敏]",
         # 金额词后面隔着别的字的不算金额；身份证号前面紧挨着金额词也遮
-        "补助对象：张三 138 1234 5678": "补助对象：张三 [手机号已脱敏]",
-        "资金联系人李四 138 1234 5678": "资金联系人李四 [手机号已脱敏]",
+        # 手机号前面自成一段的姓名也遮（11/18，同正文：以前只认座机前面的）
+        "补助对象：张三 138 1234 5678": "补助对象：[姓名已脱敏] [手机号已脱敏]",
+        "资金联系人李四 138 1234 5678": "资金联系人[姓名已脱敏] [手机号已脱敏]",
         "奖励对象张三 110101 19900307 1234": "奖励对象张三 [身份证号已脱敏]",
         "合计 110101 19900307 1234": "合计 [身份证号已脱敏]",
     }.items():
@@ -2789,3 +2790,23 @@ def test_policy_texts_kept_two_years_without_copies(session, client) -> None:  #
     copies.extract_texts(session, fetcher=fetcher, now=later)
     assert _url_rows(session) == {}
     assert [x.state for x in at.readings(session, kept.id, later)] == ["old"]
+
+
+def test_mask_contact_wrapped_mobile_and_qq_columns() -> None:
+    """PR A ③：联系人列折行手机、QQ 列数字脱敏（排除日期/金额/小数/前导0/数量编号）。"""
+    assert at.mask("张三\n1381234\n5678", column="phone") == "[姓名已脱敏]\n[手机号已脱敏]"
+    assert at._cell_label("联系人") == "phone"
+    assert at._cell_label("QQ") == "qq"
+    assert at._cell_label("QQ号") == "qq"
+    assert at._cell_label("QQ群号") == "qq"
+    assert at._cell_label("QQ数量") is None
+    assert at._cell_label("QQ编号") is None
+
+    assert at.mask("123456789", column="qq") == "[QQ号已脱敏]"
+    assert at.mask("202611221", column="qq") == "[QQ号已脱敏]"
+    assert at.mask("2026112299", column="qq") == "[QQ号已脱敏]"
+    assert at.mask("12345\n6789", column="qq") == "[QQ号已脱敏]"
+    assert at.mask("123456789、987654321", column="qq") == "[QQ号已脱敏]、[QQ号已脱敏]"
+    assert at.mask("123456789@qq.com", column="qq") == "[邮箱已脱敏]"
+    for keep in ("20261122", "100000元", "12345.67", "012345"):
+        assert at.mask(keep, column="qq") == keep
