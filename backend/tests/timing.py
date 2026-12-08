@@ -17,6 +17,8 @@ def fastest[T](
     真变慢（比如平方级）每次都慢，照样失败；CI 机器偶尔卡一下（11/24 main 上一次 0.95 秒），
     重跑就过。没超时只跑一次，平时不多花时间。before 在每次计时前调用（比如清缓存，让每次都是冷的）。
     """
+    if tries < 1:
+        raise ValueError("tries 至少是 1")
     best = float("inf")
     for _ in range(tries):
         if before is not None:
