@@ -275,6 +275,20 @@ def test_second_pass_repeated_header_and_page_fragments(monkeypatch) -> None:
             "示例甲研究院",
             "示例乙大学",
         ]
+    # 续页开头没完的一行在"序号"列上写着别的字：下面几行序号列上的数字不算（名称列上得有机构
+    # 名称），照旧接着用前面的表头读（agy 第六轮）
+    tables = [
+        [["序号", "承担单位", "类别"], ["1", "示例甲研究院", "高校"]],
+        [["原序号2", "", "保险机构"], ["3", "示例乙大学", "高校"], ["4", "示例丙有限公司", "高校"]],
+    ]
+    monkeypatch.setattr(
+        parser, "_read_pdf", lambda data: {"pages": 2, "tables": tables, "has_text": True}
+    )
+    assert [e.name for e in parse_attachment(b"%PDF-1.7 sample", "pdf")] == [
+        "示例甲研究院",
+        "示例乙大学",
+        "示例丙有限公司",
+    ]
     sub_header = [
         ["序号", "项目", "承担单位"],
         ["1", "示例项目", "示例甲研究院"],
@@ -291,6 +305,23 @@ def test_second_pass_repeated_header_and_page_fragments(monkeypatch) -> None:
         ["示例乙大学", "高校"],
     ]
     assert _names(ambiguous) == ["示例甲研究院"]
+
+
+def test_second_pass_looks_only_a_few_rows_ahead(monkeypatch) -> None:
+    """每一行没完的续行只往下看几行（_SUPPORT_ROWS），不把后面整张表复制一遍：十万行这样的行
+    不能越读越慢（agy 审阅 12/08 第六轮）。"""
+    seen: list[int] = []
+    real = parser._supported
+
+    def spy(following, indices):
+        seen.append(len(following))
+        return real(following, indices)
+
+    monkeypatch.setattr(parser, "_supported", spy)
+    rows = [["承担单位", "类别"], *([["", "保险机构"]] * 200), ["示例甲研究院", "高校"]]
+    assert _names(rows) == ["示例甲研究院"]
+    assert len(seen) == 200
+    assert max(seen) <= parser._SUPPORT_ROWS * 4
 
 
 def test_second_pass_stops_at_another_tables_header(monkeypatch) -> None:
@@ -321,6 +352,25 @@ def test_second_pass_stops_at_another_tables_header(monkeypatch) -> None:
     # 只有整格就是"序号"的才算表头行：备注里写着"原序号3"的数据行照常读
     remarks = [["承担单位", "备注"], ["示例甲研究院", "原序号3"], ["示例乙大学", ""]]
     assert _names(remarks) == ["示例甲研究院", "示例乙大学"]
+    # 先不读的地方（别的表里）像表头的行不算新表头：个人名单的续页开头只剩"保险机构"一格、
+    # 下面的"所在单位"是机构名称，也不接着读；第一张表就是个人名单的也一样（agy 第六轮）
+    tables = [
+        [["承担单位", "类别"], ["示例甲研究院", "高校"]],
+        [["序号", "姓名", "所在单位"], ["1", "示例人员", "示例乙有限公司"]],
+        [["", "", "保险机构"], ["2", "示例人员", "示例丙有限公司"]],
+    ]
+    monkeypatch.setattr(
+        parser, "_read_pdf", lambda data: {"pages": 3, "tables": tables, "has_text": True}
+    )
+    assert [e.name for e in parse_attachment(b"%PDF-1.7 sample", "pdf")] == ["示例甲研究院"]
+    people = [
+        ["序号", "姓名", "所在单位"],
+        ["1", "示例人员", "保险机构"],
+        ["2", "示例人员", "示例丙有限公司"],
+    ]
+    assert _names(people) == []
+    # 后面拿得准的表头（带"序号"格）、有第二遍名称列的，接着读
+    assert _names([*people, ["序号", "依托单位"], ["1", "示例丁研究院"]]) == ["示例丁研究院"]
 
 
 def _wide_xlsx(rows: list[list[object]], width: int = 16_000, blank_rows: int = 0) -> bytes:
@@ -368,6 +418,18 @@ def test_blank_rows_do_not_count_after_trimming(monkeypatch) -> None:
         parse_table_rows(iter(rows))
     data = _wide_xlsx([["企业名称"], ["示例科技有限公司"]], width=5, blank_rows=50)
     assert [e.name for e in parse_attachment(data, "xlsx")] == ["示例科技有限公司"]
+
+
+def test_trimmed_blank_text_still_counts(monkeypatch) -> None:
+    """去掉的空白格里的空白字也算进文字预算（不去空白格时本来就算）：一个很长的空白字被很多格
+    引用的文件，不能一格一格查很久；超了和不去空白格时报一样的话（agy 审阅 12/08 第六轮）。"""
+    monkeypatch.setattr(parser, "_MAX_TEXT_CHARS", 1_000)
+    rows = [["企业名称", *([" " * 400] * 3)], ["示例科技有限公司"]]
+    for trim in (True, False):
+        with pytest.raises(ValueError, match="文字过多"):
+            parse_table_rows(iter(rows), _trim=trim)
+    short = [["企业名称", " ", " "], ["示例科技有限公司"]]
+    assert [e.name for e in parse_table_rows(iter(short), _trim=True)] == ["示例科技有限公司"]
 
 
 def _far_row_xlsx(row_number: int) -> bytes:

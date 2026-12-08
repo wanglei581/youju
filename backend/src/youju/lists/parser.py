@@ -104,6 +104,7 @@ _MAX_RAW_ROWS = 8 * 1_048_576
 OVER_BUDGET = "暂不支持超过安全解析预算的表格（行列或单元格过多）"
 _OVER_BUDGET_TRIMMED = "暂不支持超过安全解析预算的表格（去掉空白格后行列或单元格仍过多）"
 _OVER_RAW = "暂不支持超过安全解析预算的表格（空白格或空行过多）"
+_TOO_MUCH_TEXT = "暂不支持超过安全解析预算的表格（文字过多）"
 
 
 def _blank(value: object) -> bool:
@@ -141,6 +142,12 @@ class _TableBudget:
                 end = len(row)
                 while end and _blank(row[end - 1]):
                     end -= 1
+                    # 去掉的空白字也算进文字预算（不去空白格时本来就算）：一个很长的空白字被很多格
+                    # 引用的文件，不然要一格一格查很久
+                    if isinstance(row[end], str):
+                        self.text_chars += len(row[end])
+                        if self.text_chars > _MAX_TEXT_CHARS:
+                            raise ValueError(_TOO_MUCH_TEXT)
                 if not end:
                     continue
                 row = row[:end]
@@ -150,7 +157,7 @@ class _TableBudget:
                 raise ValueError(_OVER_BUDGET_TRIMMED if trim else OVER_BUDGET)
             self.text_chars += sum(len(str(value)) for value in row if value is not None)
             if self.text_chars > _MAX_TEXT_CHARS:
-                raise ValueError("暂不支持超过安全解析预算的表格（文字过多）")
+                raise ValueError(_TOO_MUCH_TEXT)
             result.append(list(row))
         return result
 
@@ -339,14 +346,16 @@ def _same_header(row: list[str], headers: list[str]) -> bool:
 def _supported(
     following: list[list[object]], indices: tuple[int, int | None, int | None, int | None]
 ) -> bool:
-    """第二遍：像表头的一行下面最多 _SUPPORT_ROWS 行有字的里面，有一行按它的列是数据行（名称列上
-    是机构名称，见 _data_row）。"""
+    """第二遍：像表头的一行下面最多 _SUPPORT_ROWS 行有字的里面，有一行在它的名称列上是机构名称
+    （有信用代码的按代码算，见 _data_row）。序号列上的数字不算：上一页没完的一行下面也是带序号的
+    数据行，名称不在这一列。following 只用前 _SUPPORT_ROWS * 4 行，调用的地方只切这么多。"""
+    name_i, code_i = indices[0], indices[1]
     seen = 0
     for row in following[: _SUPPORT_ROWS * 4]:
         cells = [_cell(value) for value in row]
         if not any(cells):
             continue
-        if _data_row(cells, indices):
+        if _data_row(cells, (name_i, code_i, None, None)):
             return True
         seen += 1
         if seen == _SUPPORT_ROWS:
@@ -392,12 +401,13 @@ def _rule_entries(
 ) -> list[ParsedEntry]:
     """second：第二遍（_second_pass），认表头比原来的严，因为数据格里也常有第二遍的词（类别一列
     写"保险机构"，项目名里带"建设单位"）：表头格要短、以第二遍的词结尾（_second_header_index）。
-    已经认了表头时：有一格就是"序号"的行是拿得准的表头（_sequence_header），有第二遍名称列的
-    当新表头，没有的是别的表的表头，后面先不读，到下一个拿得准的表头为止；和当前表头一模一样的
-    行（重复的表头）照旧按它读；别的像表头的行，数据行（_data_row）不当新表头；在这个表头下、这张
-    表里读出企业以后，分不清是另起的表头还是数据行，原来的名称列上有字的（不是机构名称）这张表
-    后面先不读（读错列会把别的名称记成上榜），名称空着的照旧当数据行；还没读出企业时（新表的
-    开头），下面几行在它的名称列上有机构名称才当新表头（_supported），不然多半是上一页没完的一行。
+    有一格就是"序号"的行是拿得准的表头（_sequence_header）：有第二遍名称列的当新表头；没有的
+    是别的表的表头（个人名单等，第一张表也一样），后面先不读，到下一个拿得准的表头或重复的表头
+    为止，中间像表头的行都不算。和当前表头一模一样的行（重复的表头）照旧按它读。已经认了表头、
+    正在读的时候，别的像表头的行：数据行（_data_row）不当新表头；在这个表头下、这张表里读出企业
+    以后，分不清是另起的表头还是数据行，原来的名称列上有字的（不是机构名称）这张表后面先不读
+    （读错列会把别的名称记成上榜），名称空着的照旧当数据行；还没读出企业时（新表的开头），下面
+    几行在它的名称列上有机构名称才当新表头（_supported），不然多半是上一页没完的一行。
     starts：几张表连在一起读时（PDF 各页的表）每张表第一行的行号，到了就重新算"读出过企业"：
     后面一张表换了表头（前面可能还有空行、标题行）时按新表头读，没有表头的续页接着用前面的表头。
     抽出来的名称本身像第二遍的表头（"参赛企业""保险机构"，多页表格每页重复的表头）的不要。"""
@@ -416,20 +426,27 @@ def _rule_entries(
         else:
             name_index = _second_header_index(current)
             sure = _sequence_header(current)
-            if indices is not None and headers is not None:
-                if sure and name_index is None:
-                    # 带"序号"格、没有第二遍名称列：是别的表的表头（PDF 后面一张表的列是"所在单位"
-                    # 之类），不能接着用前面的表头读
-                    stopped = True
-                elif name_index is not None and not sure and not _same_header(current, headers):
+            if sure and name_index is None:
+                # 带"序号"格、没有第二遍名称列：是别的表的表头（个人名单的"姓名""所在单位"之类，
+                # 可能是第一张表，也可能是 PDF 后面一张表），后面先不读，不能接着用前面的表头读
+                stopped = True
+            elif name_index is not None and not sure:
+                if headers is not None and _same_header(current, headers):
+                    pass  # 重复的表头（分页、分批的表每段都有）：照旧按它读
+                elif stopped:
+                    # 先不读的地方（别的表里）像表头的行：多半是数据格恰好是"保险机构"这类字，
+                    # 不当新表头。只有拿得准的表头（带"序号"格）或重复的表头才接着读
+                    name_index = None
+                elif indices is not None:
                     if _data_row(cells, indices):
                         name_index = None
                     elif found:
-                        stopped = stopped or (
-                            indices[0] < len(cells) and bool(cells[indices[0]].strip())
-                        )
+                        stopped = indices[0] < len(cells) and bool(cells[indices[0]].strip())
                         name_index = None
-                    elif not _supported(rows[number + 1 :], _columns(current, name_index)):
+                    elif not _supported(
+                        rows[number + 1 : number + 1 + _SUPPORT_ROWS * 4],
+                        _columns(current, name_index),
+                    ):
                         # 下面几行的这一列没有机构名称：多半是上一页没完的一行（续页上只剩"保险机构"
                         # 这种类别的字），不是新表头
                         name_index = None
