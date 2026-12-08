@@ -8,11 +8,13 @@
 
 from __future__ import annotations
 
+import bisect
 import logging
 import re
 import time as _time
 from collections import OrderedDict, deque
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from threading import Lock
@@ -41,7 +43,20 @@ from youju.classify import (
     status_filter,
 )
 from youju.conditions import public_conditions
-from youju.crawler.detail import _name_like, redact_sensitive
+from youju.crawler.detail import (
+    _HOUSEHOLD_HAN_CELL,
+    _HOUSEHOLD_ITEM_ENDS,
+    _HOUSEHOLD_ITEM_WORDS,
+    _HOUSEHOLD_NON_NAME_ENDS,
+    _ROLE_WORDS,
+    _SENSITIVE_HOUSEHOLD,
+    _TITLED_HEADS,
+    _household_name_spans,
+    _household_row_targets,
+    _name_like,
+    redact_sensitive,
+)
+from youju.crawler.detail import _TITLES as _DETAIL_TITLES
 from youju.crawler.urls import public_url
 from youju.db import get_session
 from youju.dedup import canonical_ids, group_ids, groups_for, visible_documents
@@ -54,6 +69,7 @@ from youju.lists.lookup import (
     list_title_allowed,
     lookup_list_matches,
     lookup_name_candidates,
+    names_containing,
     public_condition,
 )
 from youju.lists.rules import candidate_key, is_person_query, normalize_name
@@ -96,6 +112,18 @@ def _request_session(session: Annotated[Session, Depends(get_session)]) -> Sessi
 
 
 SessionDep = Annotated[Session, Depends(_request_session)]
+
+
+def _repeatable_read(session: Session) -> None:
+    # 查名单一次请求要分好几步查（先找名称再按名称取条目、收录范围分几条统计）：整次请求在同一个
+    # 一致性快照里读（可重复读），数据推送中途提交，前后几步也看到同一份数据。默认连接是读已提交，
+    # 必须在第一次查询前设好；execution_options 随连接还回连接池恢复默认隔离，不影响别的接口。
+    # 进程里的缓存（收录范围、名单看板、企业数）是各请求共用的，和以前一样按数据版本认，不归这个
+    # 快照管。不写成依赖：依赖在限流和参数校验之前就跑，被拒的请求也要白借一次连接。
+    if session.in_transaction():
+        raise RuntimeError("一致性快照必须在首次数据库访问前建立")
+    session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+
 
 _TZ = ZoneInfo("Asia/Shanghai")
 _WEEK = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
@@ -696,6 +724,18 @@ _RULE_COLUMNS = (
 _RULES_RECHECK = 60.0  # 确认算完后隔多少秒再查一次
 _rules_complete = False
 _rules_checked_at = 0.0
+# 查名单整次读一个快照（_repeatable_read），规则列算完没有也按这次请求开头查到的认：重算刚结束时，
+# 别的请求会把 _rules_complete 改成真，这次快照里那些文件的规则列却还是空的，不按标题兜底就会少算。
+# 只有查名单设它；别处没设，照旧看进程里的 _rules_complete
+_REQUEST_RULES_COMPLETE: ContextVar[bool | None] = ContextVar(
+    "request_rules_complete", default=None
+)
+
+
+def _rules_done() -> bool:
+    """规则列算完没有：查名单按它请求开头查到的（_REQUEST_RULES_COMPLETE），别处看进程里的。"""
+    here = _REQUEST_RULES_COMPLETE.get()
+    return _rules_complete if here is None else here
 
 
 def note_rules_complete(session: Session) -> bool:
@@ -711,8 +751,10 @@ def note_rules_complete(session: Session) -> bool:
     pending = session.scalar(
         select(Document.id).where(or_(*(c.is_(None) for c in _RULE_COLUMNS))).limit(1)
     )
-    _rules_complete, _rules_checked_at = pending is None, stamp
-    return _rules_complete
+    # 返回这次查到的，不再读进程里的：别的请求可能刚改过它（查名单按返回值认，见 _rules_done）
+    complete = pending is None
+    _rules_complete, _rules_checked_at = complete, stamp
+    return complete
 
 
 def _kind_is(kinds: list[str]):
@@ -720,7 +762,7 @@ def _kind_is(kinds: list[str]):
     存在 rule_kind，只比较这一列；还没算的（刚升级、还没跑 youju reclassify）当场按规则判断，
     结果一样。库里没有"还没算的"时不带当场判断那一段（见 note_rules_complete）。"""
     by_rule = Document.rule_kind.in_(kinds)
-    if not _rules_complete:
+    if not _rules_done():
         by_rule = or_(
             by_rule, and_(Document.rule_kind.is_(None), kind_filter(Document.title, kinds))
         )
@@ -734,7 +776,7 @@ def _category_is(categories: list[str]):
     """项目类别筛选：只在申报通知和名单里找；类别入库时已算好存在 rule_category，
     还没算的（刚升级、还没跑 youju reclassify）当场按规则判断，结果一样。"""
     by_rule = Document.rule_category.in_(categories)
-    if not _rules_complete:
+    if not _rules_done():
         by_rule = or_(
             by_rule,
             and_(Document.rule_category.is_(None), category_filter(Document.title, categories)),
@@ -747,7 +789,7 @@ def _supports_are(supports: list[str]):
     return and_(
         _kind_is(list(SUPPORT_KINDS)),
         SUPPORT_RULES.filter(
-            Document.rule_supports, Document.title, supports, complete=_rules_complete
+            Document.rule_supports, Document.title, supports, complete=_rules_done()
         ),
     )
 
@@ -755,7 +797,7 @@ def _supports_are(supports: list[str]):
 def _industries_are(industries: list[str]):
     """产业方向筛选（按标题）：所有类型；选了几项，有其中任一项就列出。"""
     return INDUSTRY_RULES.filter(
-        Document.rule_industries, Document.title, industries, complete=_rules_complete
+        Document.rule_industries, Document.title, industries, complete=_rules_done()
     )
 
 
@@ -1154,7 +1196,7 @@ def search(
     offset: Annotated[int, Query(ge=0, le=5000)] = 0,
     open: Annotated[int | None, Query(ge=0, le=1, description="1 只看未截止（含即将截止）")] = None,
     exclude_closed: Annotated[
-        bool, Query(description="只排除人工核对且已截止的申报通知；未核对的保留；不传不改变结果")
+        bool, Query(description="只排除核对过且已截止的申报通知；未核对的保留；不传不改变结果")
     ] = False,
     levels: Annotated[
         str | None, Query(max_length=400, description="国家部委,省级,市级,区县级")
@@ -1872,6 +1914,33 @@ _LIST_COUNTS: dict[str, tuple[tuple, float, dict[int, int]]] = {}
 _LIST_COUNTS_LOCK = Lock()
 
 
+def _entry_document_filters() -> tuple:
+    """名单条目所在文件要满足的口径：名单看板的企业数（_list_entry_counts）和查名单的收录份数
+    （_named_list_groups）用同一套，见 _list_entry_counts 的说明。查询里要已连上 Document、
+    Source。"""
+    return (
+        public_condition(),
+        or_(Document.kind_override.is_(None), Document.kind_override == "名单"),
+        list_title_allowed(),
+    )
+
+
+def _documents_with_entries(session: Session) -> list[int]:
+    """有名单条目的文件编号（条目表按文件编号的索引跳着读，不逐条读，几毫秒）。
+
+    查名单的收录范围先取这几百个编号、再只在这些文件上判断公开口径（整次查名单在同一个快照里读，
+    见 _repeatable_read）：标题排除词有 200 多个，数据库有时会先把全部文件（线上约 2.6 万份）
+    逐个比一遍再连条目，12/06 本机按线上规模实测一次要 1.3 秒；只在有条目的文件上比，结果一样，
+    几十毫秒。"""
+    return list(session.scalars(select(ListEntry.document_id).distinct()))
+
+
+# 名单看板的企业数（_list_entry_counts）让 MySQL 先从"有条目的文件编号"这张派生表出发再连文件：
+# 不加时它常常先把全部文件（线上约 2.6 万份）逐个比 200 多个标题排除词，12/06 本机按线上规模实测
+# 一次约 3.9 秒；先从派生表出发不到 1 秒。这个提示只影响快慢，不影响结果
+_LISTED_FIRST_HINT = "/*+ JOIN_ORDER(listed, documents) */"
+
+
 def _list_entry_counts(session: Session, lists_revision: tuple) -> dict[int, int]:
     """{归并组主文件编号: 去重后的企业名称数}，只含至少读到一个名称的组。
 
@@ -1890,24 +1959,25 @@ def _list_entry_counts(session: Session, lists_revision: tuple) -> dict[int, int
         stamp = _time.monotonic()
         if cached and cached[0] == revision and stamp - cached[1] < LIST_COUNTS_TTL:
             return cached[2]
+        # 只在有条目的文件里算（条目连文件本来就只连得上这些，结果不变）：有条目的文件编号做成
+        # 派生表，同一条查询里先取它（几百个），再连文件判断口径、连条目汇总。一条查询读的是同一个
+        # 时刻的数据，和改前一样；提示让 MySQL 先从派生表出发（见 _LISTED_FIRST_HINT）
+        listed = select(ListEntry.document_id).distinct().subquery("listed")
         # 归并表起别名：公开来源条件的子查询里也用到 document_merges，两层不混
         merge = aliased(DocumentMerge)
         master = func.coalesce(merge.canonical_id, ListEntry.document_id)
         rows = session.execute(
             select(master, func.count(func.distinct(ListEntry.normalized_name)))
-            .select_from(ListEntry)
-            .join(Document, Document.id == ListEntry.document_id)
+            .prefix_with(_LISTED_FIRST_HINT, dialect="mysql")
+            .select_from(listed)
+            .join(Document, Document.id == listed.c.document_id)
             .join(Source, Source.id == Document.source_id)
+            .join(ListEntry, ListEntry.document_id == Document.id)
             .outerjoin(
                 merge,
                 and_(merge.duplicate_id == ListEntry.document_id, merge.active.is_(True)),
             )
-            .where(
-                public_condition(),
-                or_(Document.kind_override.is_(None), Document.kind_override == "名单"),
-                list_title_allowed(),
-                func.char_length(ListEntry.normalized_name) > 0,
-            )
+            .where(*_entry_document_filters(), func.char_length(ListEntry.normalized_name) > 0)
             .group_by(master)
         ).all()
         counts = {int(group): int(names) for group, names in rows}
@@ -1929,7 +1999,8 @@ def _list_board_payload(
         return {"records": [], "stats": {"by_year": [], "by_province": [], "by_type": []}}
 
     masters = [doc.id for doc, _ in rows]
-    details = _details(session, masters)
+    # 只要发文机关：和 _details 挑同一份详情（正文最长的那份），但不把每份名单的正文都读出来
+    meta = _detail_meta(session, masters)
     if lists_revision is None:
         lists_revision = publication_revision(session, "lists")
     # 主文件都是可见文件（不是任何生效归并的副本），所以按主文件编号取到的就是它这一组的数
@@ -1937,7 +2008,7 @@ def _list_board_payload(
 
     records: list[dict[str, Any]] = []
     for doc, src in rows:
-        detail = details.get(doc.id)
+        issuer = meta.get(doc.id, (None, None))[0]
         item_type = _list_board_type(doc.title)
         item_province = "国家部委" if src.province == "国家" else src.province
         item_year = doc.publish_date.year if doc.publish_date else None
@@ -1955,9 +2026,7 @@ def _list_board_payload(
                 "title": doc.title,
                 "date": doc.publish_date.isoformat() if doc.publish_date else None,
                 "wording": wording,
-                "issuer": normalize_issuer(
-                    detail.issuer if detail and detail.issuer else src.dept_full_name
-                ),
+                "issuer": normalize_issuer(issuer if issuer else src.dept_full_name),
                 "province": item_province,
                 "city": src.city,
                 "district": src.district,
@@ -2092,6 +2161,8 @@ MASK_MARKS = (
     ("[邮箱已脱敏]", "（这里隐去了邮箱）"),
     ("[身份证号已脱敏]", "（这里隐去了证件号）"),
     ("[银行账号已脱敏]", "（这里隐去了银行账号）"),
+    # QQ 号、QQ 群号（11/18 起入库规则遮，以前漏遮）
+    ("[QQ号已脱敏]", "（这里隐去了QQ号）"),
 )
 PHONE_MARK = "（这里隐去了电话）"
 _PAGE_BUTTONS = ("【关闭窗口】", "【打印本页】", "【字体：大 中 小】", "扫一扫在手机打开当前页")
@@ -2241,8 +2312,11 @@ def display_marks(text: str) -> str:
 # （这里隐去了电话）/62651782"——入库规则只遮带区号的座机和手机号，同一处接着列的不带区号的号码漏了。
 # 只认紧跟在已遮号码后面、用"、""/""，""或"隔开的 7–8 位号码（本地号码不以 0、1 开头，可以带"-801"
 # "转801"这样的分机），一个接一个也认；后面接着小数、金额单位、"年月日号"这类字的不算，8 位像日期
-# （20261101）的不算。别处的数字（金额、年份、文号、编号）不碰
-_PHONE_MARK_ANY = re.compile(r"（这里隐去了电话）|\[电话已脱敏\]|\[手机号已脱敏\]")
+# （20261101）的不算。别处的数字（金额、年份、文号、编号）不碰。QQ 号的标记也当已遮的号码看
+# （入库先遮成了标记，11/18 独立 Claude 第七轮："标记对页面规则透明"）
+_PHONE_MARK_ANY = re.compile(
+    r"（这里隐去了(?:电话|QQ号)）|\[电话已脱敏\]|\[手机号已脱敏\]|\[QQ号已脱敏\]"
+)
 _PHONE_TAIL = re.compile(
     r"(?P<sep>[ \t\u3000]*(?:[、/／，,；;]|或)[ \t\u3000]*|[ \t\u3000]+"
     # 下一行接着写的号码（"（这里隐去了电话）转8002⏎4682138转8002"，11/3 全库扫描）
@@ -2294,7 +2368,7 @@ def _phone_tail(text: str, at: int) -> re.Match[str] | None:
 
 def _mask_phone_tails(text: str) -> str:
     """把紧跟在已遮号码后面的号码也换成"（这里隐去了电话）"，分隔符照原样留着。"""
-    if "隐去了电话" not in text and "已脱敏]" not in text:
+    if "隐去了电话" not in text and "已脱敏]" not in text and "隐去了QQ号" not in text:
         return text
     out: list[str] = []
     done = 0
@@ -2449,6 +2523,47 @@ def _tidy_marks(text: str) -> str:
     return _MARK_RUN.sub(r"\1", text)
 
 
+def _tidy_marks_with_url_weights(text: str, weights: list[int]) -> tuple[str, list[int]]:
+    """按 _tidy_marks 同一顺序整理标记，并同步合并相邻网址标记各自的计数长度。"""
+    if "（这里隐去了" not in text:
+        return text, weights
+    if weights:
+        starts = [m.start() for m in _URL_MARK_RE.finditer(text)]
+        merged_away: set[int] = set()
+        for m in _URL_REMNANT.finditer(text):
+            k = bisect.bisect_left(starts, m.start())
+            if k + 1 < len(weights):
+                weights[k + 1] = min(
+                    weights[k] + (m.end() - m.start() - len(URL_MARK)) + weights[k + 1],
+                    _URL_CELL_CAP,
+                )
+                merged_away.add(k)
+        if merged_away:
+            weights = [w for i, w in enumerate(weights) if i not in merged_away]
+    text = _URL_REMNANT.sub("", text)
+    while True:
+        stripped = _MARK_IN_BRACKETS.sub(lambda m: m.group(1) or m.group(2), text)
+        if stripped == text:
+            break
+        text = stripped
+    if weights:
+        starts = [m.start() for m in _URL_MARK_RE.finditer(text)]
+        new_weights: list[int] = []
+        w_idx = 0
+        for m in _MARK_RUN.finditer(text):
+            if m.group(1) != URL_MARK:
+                continue
+            k = bisect.bisect_left(starts, m.start())
+            new_weights.extend(weights[w_idx:k])
+            count = m.group(0).count(URL_MARK)
+            run_weights = weights[k : k + count]
+            new_weights.append(min(sum(run_weights) + max(0, count - 1), _URL_CELL_CAP))
+            w_idx = k + count
+        new_weights.extend(weights[w_idx:])
+        weights = new_weights
+    return _MARK_RUN.sub(r"\1", text), weights
+
+
 # 正文、附件里政府原文自带的网址（D-112，创始人 11/2 同意）：显示时换成"（这里隐去了网址）"，
 # 和隐去电话一个写法——留着 http/https 网址有被判"引导跳出到浏览器"的风险（10/23 审核退回的原因
 # 之一）。认 http://、https:// 开头的和 www. 开头的（"www"挨着别的字母、数字，或在邮箱里的不算）；
@@ -2456,6 +2571,7 @@ def _tidy_marks(text: str) -> str:
 # 末尾的句点、逗号这类标点不算网址。网址外面只剩一对括号时连括号一起换：
 # "平台（https://x.gov.cn/login）"→"平台（这里隐去了网址）"。邮箱不在这次范围
 URL_MARK = "（这里隐去了网址）"
+_URL_MARK_RE = re.compile(re.escape(URL_MARK))
 # "http："后面的冒号常写成全角（"http：//www.…"），也有整个网址的标点都是全角的
 # （"http：／／www．ccgp．gov．cn"），都认
 _URL = re.compile(
@@ -2514,42 +2630,91 @@ def _hide_urls(text: str) -> str:
     return text
 
 
+def _hide_urls_with_weights(text: str) -> tuple[str, list[int]]:
+    """同 _hide_urls，并记录结果里每个 URL_MARK 对应原片段被 _URL_CELL_CAP 截断后的字数。"""
+    weights = [_URL_CELL_CAP] * text.count(URL_MARK)
+    lowered = text.lower()
+    if "http" in lowered or "www" in lowered:
+        text, weights = _replace_links_counted(text, _URL, weights)
+    if _BARE_HINT.search(text):
+        text, weights = _replace_links_counted(text, _BARE_DOMAIN, weights)
+    return text, weights
+
+
+def _link_span(text: str, match: re.Match[str], done: int) -> tuple[int, int] | None:
+    start = match.start()
+    if start < done:
+        return None
+    whole = text[start : _url_end(text, match.end())]
+    end = start + len(whole.rstrip(_URL_TRAILING))
+    if _URL_EMPTY.fullmatch(text[start:end]):
+        return None
+    left, right = start, end
+    while left > done and text[left - 1] in _URL_SPACES:
+        left -= 1
+    while right < len(text) and text[right] in _URL_SPACES:
+        right += 1
+    if left > done and right < len(text) and text[left - 1] in "（(" and text[right] in "）)":
+        return left - 1, right + 1
+    return start, end
+
+
 def _replace_links(text: str, pattern: re.Pattern[str]) -> str:
     """把 pattern 认出的网址换成"（这里隐去了网址）"；网址外面只剩一对括号时连括号一起换。"""
     out: list[str] = []
     done = 0
     for match in pattern.finditer(text):
-        start = match.start()
-        if start < done:
-            # 已经算在前一个网址断开的后半截里
+        span = _link_span(text, match, done)
+        if span is None:
             continue
-        whole = text[start : _url_end(text, match.end())]
-        end = start + len(whole.rstrip(_URL_TRAILING))
-        if _URL_EMPTY.fullmatch(text[start:end]):
-            # 只有"http://"这样的空壳，后面没有网址
-            continue
-        left, right = start, end
-        while left > done and text[left - 1] in _URL_SPACES:
-            left -= 1
-        while right < len(text) and text[right] in _URL_SPACES:
-            right += 1
-        if left > done and right < len(text) and text[left - 1] in "（(" and text[right] in "）)":
-            out.append(text[done : left - 1])
-            done = right + 1
-        else:
-            out.append(text[done:start])
-            done = end
+        span_start, span_end = span
+        out.append(text[done:span_start])
         out.append(URL_MARK)
+        done = span_end
     out.append(text[done:])
     return "".join(out)
 
 
+def _replace_links_counted(
+    text: str, pattern: re.Pattern[str], weights: list[int]
+) -> tuple[str, list[int]]:
+    out: list[str] = []
+    new_weights: list[int] = []
+    done = 0
+    w_idx = 0
+    for match in pattern.finditer(text):
+        span = _link_span(text, match, done)
+        if span is None:
+            continue
+        span_start, span_end = span
+        kept = text.count(URL_MARK, done, span_start)
+        new_weights.extend(weights[w_idx : w_idx + kept])
+        w_idx += kept
+        out.append(text[done:span_start])
+        out.append(URL_MARK)
+        new_weights.append(min(span_end - span_start, _URL_CELL_CAP))
+        done = span_end
+    new_weights.extend(weights[w_idx:])
+    out.append(text[done:])
+    return "".join(out), new_weights
+
+
 # 邮箱（11/2 F14）：全角"＠"写的（"jxkjjcc＠kjt.jiangxi.gov.cn"，入库规则只认半角"@"，漏了）和
 # 半角的都遮成"（这里隐去了邮箱）"，和入库时遮的写法一样；域名里的点、横线写成全角的（"．""—"）
-# 也认。本地部分是一串数字、入库时被当成号码遮了的（"（这里隐去了电话）@163.com"）整个换成邮箱的说法
+# 也认。本地部分是一串数字、入库时被当成号码遮了的（"（这里隐去了电话）@163.com"）整个换成邮箱的
+# 说法；QQ 号的标记也算（这次新认写法的数字用户名邮箱入库只遮用户名，见 detail._email_mark，11/19
+# 隐私合规那位第八轮）
 EMAIL_MARK = "（这里隐去了邮箱）"
 _EMAIL_ANY = re.compile(
-    r"(?:（这里隐去了电话）|\[(?:电话|手机号)已脱敏\]|(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64})"
+    r"(?:（这里隐去了(?:电话|QQ号)）|\[(?:电话|手机号|QQ号)已脱敏\]"
+    r"|(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64})"
+    r"[ \u3000]?[@＠][ \u3000]?[A-Za-z0-9-]+(?:[.．—－][A-Za-z0-9-]+)*[.．][A-Za-z]{2,63}"
+    r"(?![A-Za-z0-9-])"
+)
+
+
+_RAW_EMAIL_ANY = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}"
     r"[ \u3000]?[@＠][ \u3000]?[A-Za-z0-9-]+(?:[.．—－][A-Za-z0-9-]+)*[.．][A-Za-z]{2,63}"
     r"(?![A-Za-z0-9-])"
 )
@@ -2560,6 +2725,38 @@ def _hide_emails(text: str) -> str:
     if "@" not in text and "＠" not in text:
         return text
     return _EMAIL_ANY.sub(EMAIL_MARK, text)
+
+
+def _hide_raw_emails(text: str) -> str:
+    """只把未脱敏的邮箱换成"（这里隐去了邮箱）"，保留"（这里隐去了QQ号）＠..."里的号码标记供认姓名使用。"""
+    if "@" not in text and "＠" not in text:
+        return text
+    return _RAW_EMAIL_ANY.sub(EMAIL_MARK, text)
+
+
+_MARKED_EMAIL_ANY = re.compile(
+    r"(?:（这里隐去了(?:电话|QQ号)）|\[(?:电话|手机号|QQ号)已脱敏\])"
+    r"[ \u3000]?[@＠][ \u3000]?[A-Za-z0-9-]+(?:[.．—－][A-Za-z0-9-]+)*[.．][A-Za-z]{2,63}"
+    r"(?![A-Za-z0-9-])"
+)
+
+
+def _hide_urls_keeping_marked_emails(text: str) -> str:
+    """隐去网址时保留仍带电话/QQ标记的邮箱片段，供认姓名阶段识别前邻姓名，
+    再由 display_text 统一转为邮箱标记。"""
+    if ("@" not in text and "＠" not in text) or ("隐去了" not in text and "已脱敏]" not in text):
+        return _hide_urls(text)
+    out: list[str] = []
+    done = 0
+    for match in _MARKED_EMAIL_ANY.finditer(text):
+        if match.start() > done:
+            out.append(_hide_urls(text[done : match.start()]))
+        out.append(match.group(0))
+        done = match.end()
+    if done == 0:
+        return _hide_urls(text)
+    out.append(_hide_urls(text[done:]))
+    return "".join(out)
 
 
 # 电话类标签（电话、手机、传真、技术支持、咨询、联系方式、热线、值班）后面同一句里的本地号码
@@ -2577,10 +2774,30 @@ _LOCAL_NUMBER = re.compile(
 )
 _CONTEXT_STOP = re.compile(r"[。！？!?\n]")
 _CONTEXT_WINDOW = 300
-# 写在已遮号码前面的本地号码（"65119071、（这里隐去了电话）"）
+_PAGE_MARK_ANY = re.compile(r"（这里隐去了(?:联系人|署名|电话|QQ号)）")
+
+
+def _short(text: str) -> str:
+    """量长短、远近用：遮成的标记（"（这里隐去了联系人）"十个字，比原来的"张三""6543…"长）都按两个字算。
+    只缩入库先遮的联系人、署名、电话、QQ 号标记；邮箱、网址原本可以很长，不在这里缩成两个字
+    （11/19 隐私合规那位、正确性那位第十轮；二次脱敏与信用代码复核）。"""
+    return _PAGE_MARK_ANY.sub("某某", text)
+
+
+def _window_end(text: str, start: int, size: int) -> int:
+    """从 start 往后 size 个字的位置，标记按两个字算（见 _short）。"""
+    end, left = start, size
+    while left > 0 and end < len(text):
+        mark = _PAGE_MARK_ANY.match(text, end) if text[end] == "（" else None
+        end = end + 1 if mark is None else mark.end()
+        left -= 1 if mark is None else 2
+    return end
+
+
+# 写在已遮号码前面的本地号码（"65432109、（这里隐去了电话）"；QQ 号的标记也算，同 _PHONE_MARK_ANY）
 _NUMBER_BEFORE_MARK = re.compile(
     r"(?<![0-9A-Za-z])[2-9]\d{6,7}(?![0-9])"
-    r"(?=[ \t\u3000]*[、/／，,或；;][ \t\u3000]*（这里隐去了电话）)"
+    r"(?=[ \t\u3000]*[、/／，,或；;][ \t\u3000]*（这里隐去了(?:电话|QQ号)）)"
 )
 
 
@@ -2607,7 +2824,7 @@ def _mask_context_numbers(text: str) -> str:
     """把电话类标签后面同一句里的本地号码、已遮号码前面的本地号码换成"（这里隐去了电话）"。"""
     spans: list[tuple[int, int]] = []
     for label in _PHONE_CONTEXT.finditer(text):
-        end = min(len(text), label.end() + _CONTEXT_WINDOW)
+        end = _window_end(text, label.end(), _CONTEXT_WINDOW)
         stop = _CONTEXT_STOP.search(text, label.end(), end)
         if stop is not None:
             end = stop.start()
@@ -2647,6 +2864,16 @@ _ORG_CELL_END = re.compile(
 _NUMERIC_HEAD = re.compile(
     r"金额|经费|资金|元|数|量|额|投资|面积|产值|收入|利润|编号|代码|序号|邮编|日期|时间|年|号"
 )
+# QQ 列排除金额/数量/编号/日期，但保留"QQ号""QQ群号"（不含"|号"）
+_NON_QQ_NUMERIC_HEAD = re.compile(
+    r"金额|经费|资金|元|数|量|额|投资|面积|产值|收入|利润|编号|代码|序号|邮编|日期|时间|年"
+)
+_QQ_HEAD = re.compile(r"(?<![A-Za-z0-9])(?:QQ|qq|Qq|ＱＱ)")
+_BARE_QQ_LABEL = re.compile(
+    r"(?<![A-Za-z0-9])(?:联系|咨询|工作|官方)?(?:QQ|qq|Qq|ＱＱ)(?:群)?(?:号码?)?\s*[:：]?"
+)
+_QQ_NUMBER_CELL = re.compile(r"(?<![0-9A-Za-z])[1-9]\d{4,10}(?![0-9A-Za-z])")
+_EMAIL_AT_AFTER = re.compile(r"[ \u3000]?[@＠]")
 # 一格里只写着电话类标签（"联系方式:""联系电话："），右边那格是号码
 _BARE_PHONE_LABEL = re.compile(
     r"(?:联系|咨询|办公)?(?:电\s*话|手\s*机|联系方式|传\s*真)(?:号码?)?\s*[:：]?"
@@ -2658,6 +2885,29 @@ def _mask_local_numbers(text: str) -> str:
     return _LOCAL_NUMBER.sub(
         lambda m: PHONE_MARK if _is_phone_number(text, m) else m.group(0), text
     )
+
+
+def _mask_qq_numbers(text: str) -> str:
+    """QQ 列格子里 5–11 位非零开头的 QQ 号码换成"（这里隐去了QQ号）"；
+    邮箱、日期、金额、小数、热线、编号不算。"""
+
+    def repl(match: re.Match[str]) -> str:
+        after = text[match.end() : match.end() + 3]
+        if _EMAIL_AT_AFTER.match(after):
+            return match.group(0)
+        if _DATE_DIGITS.fullmatch(match.group(0)):
+            return match.group(0)
+        if _unit_after(text, match.end()):
+            return match.group(0)
+        if after[:1] in ".．" and after[1:2].isdigit():
+            return match.group(0)
+        if _HOTLINE_HEAD.search(text, max(0, match.start() - 8), match.start()):
+            return match.group(0)
+        if _CODE_BEFORE.search(text, max(0, match.start() - 8), match.start()):
+            return match.group(0)
+        return QQ_MARK
+
+    return _QQ_NUMBER_CELL.sub(repl, text)
 
 
 # 正文里还漏着的几种号码写法（11/3：11/2 第 3 轮复测和全库扫描）。只在"电话语境"里认，免得把
@@ -2693,13 +2943,42 @@ _HAN_AFTER = re.compile(r"[\u4e00-\u9fff]")
 _HAN_AFTER_OK = frozenset("转或至和及")
 _NAME_SEP_BEFORE = re.compile(
     r"(?P<open>[ \t\u3000]*[（(][ \t\u3000]*)$"
-    r"|(?:[ \t\u3000]*[，,、][ \t\u3000]*|[ \t\u3000]*\n[ \t\u3000]*|[ \t\u3000]+)$"
+    # 隔开符也认"；/"（11/18 独立 Claude 第六轮）
+    r"|(?:[ \t\u3000]*[，,、；;/／][ \t\u3000]*|[ \t\u3000]*\n[ \t\u3000]*|[ \t\u3000]+)$"
 )
 _CLOSE_AFTER = re.compile(r"[ \t\u3000]*[）)]")
-# 号码后面紧跟大写字母加数字的编码（"91220101 MA0Y5F26"：统一社会信用代码被空格拆开）不是电话
-_CODE_AFTER = re.compile(r"[ \t\u3000]*[A-Z][A-Z0-9]{3,}")
+# 被空格或直接拆开的统一社会信用代码（"91220101 MA0Y5F26" / "91220101MA0Y5F261X"：
+# 后段必须字母开头且含数字）不是电话，"张三 87654321 ABCD" 与 "张三 91220101 1A234567" 仍遮蔽
+_CREDIT_HEAD = re.compile(r"(?:2[19]|3[1-59]|4[19]|5[1-39]|6[19]|7[129]|8[19]|9[1-39])\d{6}")
+_CODE_AFTER = re.compile(r"[ \t\u3000]*[A-Z](?=[A-Z0-9]*\d)[A-Z0-9]{7,9}(?![A-Za-z0-9])")
 _UNIT_LINE_END = re.compile(r"(?:[处科室局委办厅站所院组队]|中心|部门|单位|纪委|监委)[ \t\u3000]*$")
 _VERB_BEFORE_NUMBER = re.compile(r"(?:致电|电询|拨打)[^。！？!?\n]{0,20}$")
+_CREDIT_VERB_BEFORE_NUMBER = re.compile(r"(?:致电|电询|拨打)[^。！？!?；;\n]{0,12}\Z")
+_CALL_VERBS = ("致电", "电询", "拨打")
+_LONG_MEASURE = (
+    "占位符" + "x" * 18
+)  # 21 字：已遮的"（这里隐去了网址）"（以及信用代码分支里的邮箱）按超长算
+
+
+def _verb_before_text(text: str) -> str:
+    """量"致电"到普通号码中间有多远：邮箱先并成标记按实长（9 字）算，和入库/二次显示
+    看到的距离一致（既不漏遮"致电（这里隐去了邮箱）      87654321"，也不因长邮箱后漏遮真实电话）；
+    已遮网址标记按 21 字算（原文网址保留实长），联系人等短标记按两字算。"""
+    text = _hide_emails(text).replace(URL_MARK, _LONG_MEASURE)
+    return _short(text)
+
+
+def _credit_verb_before_text(text: str) -> str:
+    """量"致电"到拆开信用代码中间有多远：任何邮箱/网址（含已遮标记）都按 21 字算，避免
+    邮箱或网址遮后拉近距离，把"致电……/邮箱或网址/91220101 MA0Y5F261X"误遮成电话。"""
+    text = (
+        _hide_urls(_hide_emails(text))
+        .replace(URL_MARK, _LONG_MEASURE)
+        .replace(EMAIL_MARK, _LONG_MEASURE)
+    )
+    return _short(text)
+
+
 # 一行一串号码只认 8 位或区号连写的：7 位的一串（"2060501、2060502"）更像科目编码（agy 审阅）
 _ONE_NUMBER = r"(?:0\d{2,3}[2-9]\d{6,7}|[2-9]\d{7}(?:(?:[-－]|转)\d{1,6})?)"
 _NUMBER_LIST_LINE = re.compile(
@@ -2708,9 +2987,35 @@ _NUMBER_LIST_LINE = re.compile(
 )
 
 
+# 已遮的联系人标记（入库那层照页面规则 ③ 遮人名时看到的是入库的写法"[姓名已脱敏]"，见
+# detail._page_names_before）。往前看姓名的规则遇到它：标记当姓名看，跳过它接着往前看——入库先遮了
+# 号码旁边的姓名，再往前的姓名主干页面上是连着认出来的（"张三处长 李某，号码"，11/18 独立 Claude
+# 第七轮）
+_SKIPPED_CONTACT = r"(?:（这里隐去了联系人）|\[姓名已脱敏\])"
+# 号码前面紧挨着的一串联系人标记（标记中间、标记和号码中间可以隔着空格、逗号、斜杠、括号、换行）
+_CONTACTS_BEFORE = re.compile(
+    rf"{_SKIPPED_CONTACT}(?:[ \t\u3000]*[，,、；;/／]?[ \t\u3000]*{_SKIPPED_CONTACT})*"
+    r"(?:[ \t\u3000]*[（(，,、；;/／]?[ \t\u3000]*|[ \t\u3000]*\n[ \t\u3000]*)$"
+)
+
+
 def _name_before(text: str, start: int) -> tuple[int, int] | None:
     """号码前面隔着括号、逗号、空格、换行的是不是人名（3 个字不像就看后 2 个字）；
-    是就给这个名字在 text 里的位置。"""
+    是就给这个名字在 text 里的位置。中间隔着已遮的联系人标记的，跳过标记接着看标记前面
+    （"刘老师 （这里隐去了联系人）/号码""刘老师（这里隐去了联系人）号码"）。"""
+    skipped = _CONTACTS_BEFORE.search(text, max(0, start - 80), start)
+    if skipped is not None:
+        mark = skipped.start()
+        # 标记前面隔着空格、逗号的照下面一样认；紧挨着的，标记开头的括号当隔开的括号
+        found = _name_word_before(text, mark)
+        if found is None and text.startswith("（", mark):
+            found = _name_word_before(text, mark + 1)
+        return found
+    return _name_word_before(text, start)
+
+
+def _name_word_before(text: str, start: int) -> tuple[int, int] | None:
+    """_name_before 不看标记的那一截：start 前面隔着括号、逗号、空格、换行的人名。"""
     base = max(0, start - 12)
     window = text[base:start]
     sep = _NAME_SEP_BEFORE.search(window)
@@ -2731,6 +3036,22 @@ def _name_before(text: str, start: int) -> tuple[int, int] | None:
                 return None
             return begin, end
     return None
+
+
+_CALL_VERB_BEFORE = re.compile(r"(?:致电|电询|拨打|联系|咨询|询问|找)$")
+
+
+def _whole_or_called(text: str, begin: int, end: int) -> bool:
+    """标记前面认出的人名（③ 的标记版）只认整个词（前面不是汉字）、单位或学校名后面的姓加称呼
+    （"某某大学张老师 （这里隐去了电话）"，前面那截的结尾同入库的 detail._TITLED_HEADS；"值班老师"
+    "相关同志"不算，11/19 正确性那位第八轮），或者前面紧挨着"致电""联系"这类词的（"请致电王某
+    （这里隐去了电话）"）：长词的尾巴不当人名（"测试应用场景资源 （这里隐去了电话）"的
+    "景资源"）。"""
+    if begin == 0 or not re.match(f"[{_HAN_RANGE}]", text[begin - 1]):
+        return True
+    if text[begin:end].endswith(_DETAIL_TITLES) and text.endswith(_TITLED_HEADS, 0, begin):
+        return True
+    return _CALL_VERB_BEFORE.search(text, max(0, begin - 4), begin) is not None
 
 
 def _name_line(text: str, begin: int, end: int) -> bool:
@@ -2778,7 +3099,7 @@ def _block_lines(text: str) -> list[tuple[int, int]]:
         rest = line[heading.end() :].strip()
         if rest and not (_PHONE_MARK_ANY.search(rest) or _LOCAL_NUMBER.search(rest)):
             continue
-        if "。" in rest or len(rest) > 60:
+        if "。" in rest or len(_short(rest)) > 60:
             continue
         for j in range(i + 1, min(len(lines), i + 1 + _BLOCK_LINES)):
             following = lines[j].rstrip("\r")
@@ -2790,16 +3111,20 @@ def _block_lines(text: str) -> list[tuple[int, int]]:
 
 
 def _mask_more_numbers(text: str) -> str:
-    """把上面 ①–⑤ 几种语境里的号码换成"（这里隐去了电话）"。"""
-    if not any(c.isdigit() for c in text):
+    """把上面 ①–⑤ 几种语境里的号码换成"（这里隐去了电话）"；遮成标记的号码前面的人名也遮。"""
+    if not any(c.isdigit() for c in text) and _NUMBER_MARK_ANY.search(text) is None:
         return text
     spans: list[tuple[int, int, str]] = []
     blocks = _block_lines(text)
     for number in _LOCAL_NUMBER.finditer(text):
-        if not _is_phone_number(text, number) or _CODE_AFTER.match(text, number.end()):
-            continue
         start, end = number.span()
         before = text[max(0, start - 30) : start]
+        if not _is_phone_number(text, number):
+            continue
+        credit_split = (
+            _CREDIT_HEAD.fullmatch(number.group(0)) is not None
+            and _CODE_AFTER.match(text, end) is not None
+        )
         next_char = text[end : end + 1]
         coded = bool(_HAN_AFTER.match(next_char)) and next_char not in _HAN_AFTER_OK
         unit = None if coded else _UNIT_BEFORE_NUMBER.search(before)
@@ -2811,6 +3136,23 @@ def _mask_more_numbers(text: str) -> str:
             # 单位名下一行写的号码：这一行只有号码、而且是 8 位以上才算（"某研究院⏎3000000"不算）
             unit = None
         name = None if coded else _name_before(text, start)
+        search_end = start - 1 if start > 0 and text[start - 1] == "\n" else start
+        line_start = text.rfind("\n", 0, search_end) + 1
+        last_verb = max(text.rfind(v, line_start, start) for v in _CALL_VERBS)
+        if last_verb >= 0:
+            before_slice = text[last_verb:start]
+            before_verb = (
+                _credit_verb_before_text(before_slice)
+                if credit_split
+                else _verb_before_text(before_slice)
+            )
+            verb = (_CREDIT_VERB_BEFORE_NUMBER if credit_split else _VERB_BEFORE_NUMBER).search(
+                before_verb
+            )
+        else:
+            verb = None
+        if credit_split and name is None and verb is None:
+            continue
         if name is not None:
             # 号码前面是人名：名字也遮（"某处⏎张某⏎号码"这样分行写的，遮姓名那一步认不出来）
             spans.append((*name, _CONTACT_MARK))
@@ -2818,9 +3160,20 @@ def _mask_more_numbers(text: str) -> str:
             name is not None
             or unit is not None
             or any(a <= start and end <= b for a, b in blocks)
-            or _VERB_BEFORE_NUMBER.search(before)
+            or verb is not None
         ):
             spans.append((*_with_brackets(text, start, end), PHONE_MARK))
+    # ③ 也看遮成标记的号码（电话、QQ 号）：入库时先遮了号码，上面按原始数字认不到，前面的人名
+    # 照样遮（"请致电王老师 （这里隐去了电话）"，11/18 独立 Claude 第六轮）。"班主任""申请表"这类
+    # 身份词、文书名（detail._ROLE_WORDS）不当人名（11/19 正确性那位第八轮）
+    for mark in _NUMBER_MARK_ANY.finditer(text):
+        name = _name_before(text, mark.start())
+        if (
+            name is not None
+            and _whole_or_called(text, *name)
+            and text[name[0] : name[1]] not in _ROLE_WORDS
+        ):
+            spans.append((*name, _CONTACT_MARK))
     at = 0
     for line in text.split("\n"):
         if _NUMBER_LIST_LINE.fullmatch(line):
@@ -2866,14 +3219,23 @@ def display_text(text: str) -> str:
 # 核对 AI 原句的都不变
 def shown_quote(text: str | None) -> str | None:
     """一句原文片段按显示层给；不是字符串（没有原句）照原样。"""
-    return display_text(text) if isinstance(text, str) else text
+    if not isinstance(text, str):
+        return text
+    cur = text
+    for _ in range(4):
+        src = cur.replace(_CONTACT_MARK, "[姓名已脱敏]")
+        step = display_text(_mask_quote_names(display_text(redact_sensitive(src))))
+        if step == cur:
+            break
+        cur = step
+    return cur
 
 
 def shown_due(data: dict | None) -> dict | None:
     """截止的公开写法（deadline_excerpts.View.public）里的原句按显示层给，返回副本。"""
     if not data or not isinstance(data.get("quote"), str):
         return data
-    return {**data, "quote": display_text(data["quote"])}
+    return {**data, "quote": shown_quote(data["quote"])}
 
 
 def _shown_fields(fields: dict[str, Any]) -> dict[str, Any]:
@@ -2922,15 +3284,51 @@ _LABEL_AT_END = re.compile(
 # 写着电话的行：有号码（或入库时遮过的号码）的，像姓名的都遮（"吾慧星、张竞博，电话：
 # （这里隐去了电话）""刘老师，（这里隐去了电话）""联系电话：88888888（李四）"）；只有"电话""手机"
 # 字样、没有号码的（表头"联系电话"、"联系电话：张三、李四"），只遮带称呼的和"电话：""手机："后面的
+# 遮成标记的号码：电话（手机号也写这个）、QQ 号。入库时先换成了标记，这里按原始数字认号码的规则
+# 认不到，旁边的姓名要照样遮（11/18 独立 Claude 第六轮）。QQ 号的标记算"这一行有号码"，但光有它
+# 不算电话行。邮箱的标记不算（"简历：（这里隐去了邮箱）"的"简历"不当姓名）；这次新认写法的、用户名
+# 是一串数字的邮箱，入库只把用户名遮成 QQ 号的标记、留着"＠域名"（detail._email_mark），这里按号码
+# 认，最后再并成邮箱（_hide_emails）
+QQ_MARK = "（这里隐去了QQ号）"
+_NUMBER_MARKS = (PHONE_MARK, QQ_MARK)
+_NUMBER_MARK_ANY = re.compile("|".join(map(re.escape, _NUMBER_MARKS)))
 _PHONE_LINE = re.compile(rf"电话|手机|{PHONE_MARK}")
 _PHONE = (
-    rf"(?:{PHONE_MARK}|(?<!\d)0\d{{2,3}}[-－]?\d{{7,8}}(?!\d)|(?<!\d)1[3-9]\d{{9}}(?!\d)"
+    rf"(?:{PHONE_MARK}|{QQ_MARK}"
+    r"|(?<!\d)0\d{2,3}[-－]?\d{7,8}(?!\d)|(?<!\d)1[3-9]\d{9}(?!\d)"
     r"|(?<!\d)\d{7,8}(?!\d))"
 )
 _PHONE_ANY = re.compile(_PHONE)
 _PHONE_LABEL = re.compile(r"(?:电\s*话|手\s*机)(?:号码?)?\s*[:：]")
-# "联系人："写在上一行末尾、下面一行一个"姓名 电话"的：这几行都遮
-_CONTACT_ROW = re.compile(rf"^\s*[{chr(0x4E00)}-{chr(0x9FFF)}·]{{2,4}}\s*[，,、:：]?\s*{_PHONE}")
+# "联系人："写在上一行末尾、下面一行一个"姓名 电话"的：这几行都遮（用占有量词避免长空白回溯）
+_ROW_SEP = r"\s*+(?:[，,、/／]\s*+)?+"
+_ROW_END_SEP = r"\s*+(?:[，,、:：]\s*+)?+"
+_CONTACT_ROW = re.compile(rf"^\s*+[{chr(0x4E00)}-{chr(0x9FFF)}·]{{2,4}}{_ROW_END_SEP}{_PHONE}")
+# 姓名已经遮成联系人标记的"姓名 电话"行（入库先遮了号码旁边的姓名；"张三处长 （这里隐去了联系人）
+# 号码"这样一行几个的也算）：也接着往下认。主干入库存原样的"张三 138…""索某某 138…"（新加的姓）、
+# 不在标签下第一行的"周老师 138…"，主干页面认出"姓名 电话"行、接着遮下一行（11/19 正确性那位第八到
+# 十轮，隐私合规那位第九轮）。经过它往下接的行，本身是"姓名 电话"行，或者有像姓名的词（_any_name，
+# "申请表"这类文书名、身份词不算）就遮："邮寄地址：某某路1号 李四（收）""某某局 王五"遮，"附件：1.
+# 申报书""附件：申报书 20261108"不遮
+# 姓名和号码中间夹着"电话""手机""座机""邮箱"这类标签的（"张三手机：138…"，主干按"姓名 电话"行认，
+# 入库遮了姓名以后是"（这里隐去了联系人）手机：（这里隐去了电话）"）也算（11/19 隐私合规那位第十轮）
+_ROW_LABEL = r"(?:(?:联系)?(?:电话|手机|座机|固话)(?:号码?)?|(?:电子)?(?:邮箱|邮件))"
+_MARKED_ROW = re.compile(
+    rf"^\s*+(?:[{chr(0x4E00)}-{chr(0x9FFF)}·]{{2,4}}{_ROW_SEP})?{_SKIPPED_CONTACT}"
+    rf"(?:{_ROW_SEP}{_SKIPPED_CONTACT})*+(?:{_ROW_SEP}{_ROW_LABEL})?+"
+    rf"{_ROW_END_SEP}{_PHONE}"
+)
+
+
+def _any_name(line: str) -> bool:
+    """一行里有像姓名的词（按页面认姓名那一套 _masked、字间带空格的 _SPACED_NAME；"申请表"这类
+    文书名、身份词不算）。"""
+    words = [w for w in _CONTACT_SPLIT.split(line.strip()) if w]
+    return any(
+        w not in _ROLE_WORDS and _masked(w, _CONTACT_MARK) is not None for w in words
+    ) or any(_person(m.group(0).replace(" ", "")) for m in _SPACED_NAME.finditer(line))
+
+
 _TITLE_END = (
     "老师",
     "先生",
@@ -2954,7 +3352,10 @@ _EDITOR = re.compile(
 _CONTACT_SPLIT = re.compile(r"[\s；;，,、：:（）()\[\]【】/／]+")
 _HAN_CHAR = f"{chr(0x4E00)}-{chr(0x9FFF)}"
 _UNIT_END_CHARS = "处科室局厅部办站所院会队组股区"
-_UNIT_THEN_NAME = re.compile(rf"[{_UNIT_END_CHARS}]([{_HAN_CHAR}]{{2,3}})$")
+_UNIT_THEN_NAME = re.compile(
+    rf"(?:[{_UNIT_END_CHARS}]|中心|公司|集团|大学|学院|学校|医院|银行|基地|园区|协会|学会)"
+    rf"([{_HAN_CHAR}]{{2,3}})$"
+)
 # 字间带空格的姓名（"联系人：张 三""孟 双、王 璐 联系电话"）：前后不能再接着一个单字（"张 三 李 四"
 # 分不清，不遮）
 _SPACED_NAME = re.compile(
@@ -3032,7 +3433,7 @@ def _masked(token: str, mark: str) -> str | None:
     if len(parts) >= 2 and all(_person(p) for p in parts):
         return re.sub(r"[^和与及]+", mark, token)
     match = _UNIT_THEN_NAME.search(token)
-    if match and _person(match.group(1)):
+    if match and match.group(1) not in _ROLE_WORDS and _person(match.group(1)):
         return token[: match.start(1)] + mark
     return None
 
@@ -3052,24 +3453,151 @@ def _mask_line(line: str, tokens: list[str], mark: str) -> str:
     return line
 
 
-def _mask_contact_names(text: str) -> str:
+_CROSS_PHONE_LABEL = re.compile(
+    r"^\s*(?:(?:联\s*系\s*)?(?:电\s*话|手\s*机|座\s*机|固\s*话)|传\s*真)(?:号码?)?\s*[:：]"
+)
+_BARE_PHONE_MARK_LINE = re.compile(rf"^\s*{re.escape(PHONE_MARK)}(?:\s|$|[，,、；;])")
+_TAIL_SPACED_NAME = re.compile(rf"(?:^|(?<=[、，, \t\u3000])){_SPACED_NAME.pattern}$")
+_TAIL_HAN_WORD = re.compile(rf"(?<![{_HAN_CHAR}·])([{_HAN_CHAR}·]{{2,15}})$")
+_STANDALONE_HAN_LINE = re.compile(rf"^\s*([{_HAN_CHAR}·]{{2,4}})\s*$")
+_STANDALONE_SPACED_LINE = re.compile(rf"^\s*([{_HAN_CHAR}](?: [{_HAN_CHAR}]){{1,2}})\s*$")
+
+
+def _mask_household_lines(text: str, mark: str = _CONTACT_MARK) -> str:
+    """帮扶/低保户表格与行内姓名按 _household_name_spans 遮蔽。"""
+    spans = sorted(set(_household_name_spans(text)))
+    if not spans:
+        return text
+    out: list[str] = []
+    at = 0
+    for start, end in spans:
+        if start < at:
+            continue
+        out.append(text[at:start])
+        out.append(mark)
+        at = end
+    out.append(text[at:])
+    return "".join(out)
+
+
+def _mask_line_before_phone(line: str, next_line: str) -> str:
+    """下一行以'电话：…'开头并带号码（或单独电话标记）时，遮掉本行末尾的姓名。"""
+    if not next_line:
+        return line
+    if _CROSS_PHONE_LABEL.match(next_line) and _PHONE_ANY.search(next_line):
+        cut = len(line)
+        while cut > 0 and line[cut - 1] in " \t\u3000\r":
+            cut -= 1
+        if cut > 0 and line[cut - 1] in "，,、；;":
+            cut -= 1
+        spans: list[tuple[int, int, str]] = []
+        pos = cut
+        while pos > 0:
+            while pos > 0 and line[pos - 1] in "、，, \t\u3000":
+                pos -= 1
+            if line.endswith(_CONTACT_MARK, 0, pos):
+                pos -= len(_CONTACT_MARK)
+                continue
+            if line.endswith("[姓名已脱敏]", 0, pos):
+                pos -= len("[姓名已脱敏]")
+                continue
+            win_start = max(0, pos - 64)
+            window = line[win_start:pos]
+            spaced = _TAIL_SPACED_NAME.search(window)
+            if spaced is not None:
+                word = spaced.group(0).replace(" ", "")
+                if (
+                    word not in _ROLE_WORDS
+                    and word not in _NOT_NAME_WORDS
+                    and word not in _ATT_NOT_NAMES
+                    and _person(word)
+                ):
+                    abs_start = win_start + spaced.start()
+                    abs_end = win_start + spaced.end()
+                    spans.append((abs_start, abs_end, _CONTACT_MARK))
+                    pos = abs_start
+                    continue
+            han = _TAIL_HAN_WORD.search(window)
+            if han is None:
+                break
+            tok = han.group(1)
+            if (
+                tok in _ROLE_WORDS
+                or tok in _NOT_NAME_WORDS
+                or not _att_name_token(tok)
+                or (new := _masked(tok, _CONTACT_MARK)) is None
+            ):
+                break
+            abs_start = win_start + han.start(1)
+            abs_end = win_start + han.end(1)
+            spans.append((abs_start, abs_end, new))
+            if new != _CONTACT_MARK:
+                break
+            pos = abs_start
+        if not spans:
+            return line
+        out: list[str] = []
+        at = 0
+        for start, end, mark in reversed(spans):
+            out.append(line[at:start])
+            out.append(mark)
+            at = end
+        out.append(line[at:])
+        return "".join(out)
+    if _BARE_PHONE_MARK_LINE.match(next_line):
+        if m := _STANDALONE_HAN_LINE.match(line):
+            tok = m.group(1)
+            if (
+                tok not in _ROLE_WORDS
+                and tok not in _NOT_NAME_WORDS
+                and _att_name_token(tok)
+                and _person(tok)
+            ):
+                return line[: m.start(1)] + _CONTACT_MARK + line[m.end(1) :]
+        elif m := _STANDALONE_SPACED_LINE.match(line):
+            tok = m.group(1).replace(" ", "")
+            if (
+                tok not in _ROLE_WORDS
+                and tok not in _NOT_NAME_WORDS
+                and _att_name_token(tok)
+                and _person(tok)
+            ):
+                return line[: m.start(1)] + _CONTACT_MARK + line[m.end(1) :]
+    return line
+
+
+def _mask_contact_names(text: str, *, mask_household: bool = True) -> str:
     """给出正文前，联系人所在的行、只写了电话的行、网站编审署名里像姓名的词（常见姓氏开头的
     2–3 个字，和入库脱敏认姓名同一套）再遮一遍。以前入库时只遮了"联系人："后面的第一个词：
     "联系人：（这里隐去了联系人）某某处 张三"的张三、"刘老师，电话……""一审：张三"都还在
     （D-092 让名单类通知的正文也能读，10/25 用本机数据副本实测发现；Grok、agy 审阅补了连写、
     拆行、空格隔开的写法）。"""
+    if mask_household:
+        text = _mask_household_lines(text, _CONTACT_MARK)
+    lines = text.split("\n")
     out = []
     after_label = False
-    for line in text.split("\n"):
+    # 往下接的这一串"姓名 电话"行里有姓名遮成标记的（_MARKED_ROW）：后面的行要本身是"姓名 电话"行、
+    # 或者有像姓名的词才遮（见 _MARKED_ROW 上面）
+    by_mark = False
+    for idx, line in enumerate(lines):
         if not line.strip():
             # 空行不打断"标签写在上一行末尾"：下面第一行有字的照样遮
             out.append(line)
             continue
         raw = line
-        contact = (after_label and not _FORM_FIELD.search(line)) or (
-            _CONTACT_LABEL.search(line) is not None
+        follow = after_label and (
+            not by_mark
+            or _CONTACT_ROW.match(raw) is not None
+            or _MARKED_ROW.match(raw) is not None
+            or _any_name(raw)
         )
         editor = _EDITOR.search(line) is not None
+        strip_mark = editor or _is_household_line(line)
+        contact = (follow and not _FORM_FIELD.search(line)) or (
+            _CONTACT_LABEL.search(line.replace(_CONTACT_MARK, "") if strip_mark else line)
+            is not None
+        )
         tokens = [w for w in _CONTACT_SPLIT.split(line) if w]
         if contact:
             line = _mask_line(line, tokens, _CONTACT_MARK)
@@ -3085,9 +3613,14 @@ def _mask_contact_names(text: str) -> str:
                 if t.endswith(_TITLE_END) or (label is not None and line.find(t) >= label.end())
             ]
             line = _mask_line(line, near_label, _CONTACT_MARK)
+        if idx + 1 < len(lines):
+            line = _mask_line_before_phone(line, lines[idx + 1])
         # 标签写在行尾的，下一行也遮；下面接着是一行一个"姓名 电话"的，一直遮到不是为止
-        row = after_label and _CONTACT_ROW.match(raw) is not None
-        after_label = _LABEL_AT_END.search(line) is not None or row
+        label = _LABEL_AT_END.search(line) is not None
+        main_row = follow and _CONTACT_ROW.match(raw) is not None
+        marked_row = follow and not main_row and _MARKED_ROW.match(raw) is not None
+        after_label = label or main_row or marked_row
+        by_mark = not label and (marked_row or (main_row and by_mark))
         out.append(line)
     return "\n".join(out)
 
@@ -3101,6 +3634,16 @@ def _mask_contact_names(text: str) -> str:
 #   4. 表格：列名是"联系人""负责人""姓名"这类的格子，和只写着"联系人"那一格的下一格。
 # 正文那套是整行判断（行里有"联系人""联系方式"就把整行像姓名的词都遮）：附件里的表头、长表格行、
 # 长句子这样遮会误遮"万元""申请日""安装""成长期"这类词（本机库全量对比看到的），所以收窄到上面几处
+def _is_household_line(line: str) -> bool:
+    """含低保/帮扶词的行里，已遮联系人标记不当成'联系人：'标签往后续遮同行的项目格。"""
+    return (
+        _SENSITIVE_HOUSEHOLD.search(line) is not None
+        or "帮扶" in line
+        or "结对" in line
+        or "户主" in line
+    )
+
+
 _ATT_LABEL = re.compile(
     rf"(?:联\s*系\s*人|联\s*络\s*人|经\s*办\s*人)(?:及其?(?:电话|手机|职务|联系方式))?\s*[:：]?"
     rf"|联系方式\s*[:：]|{_PHONE_LABEL.pattern}"
@@ -3108,17 +3651,104 @@ _ATT_LABEL = re.compile(
 _ATT_FIELD = re.compile(rf"[{_HAN_CHAR}]{{2,6}}\s*[:：]")
 _ATT_STOP = re.compile(r"[。；;！？!?\n]")
 _ATT_WINDOW = 40
-_ATT_BEFORE_PHONE = re.compile(rf"([{_HAN_CHAR}·](?: ?[{_HAN_CHAR}·]){{1,5}})[\s，,、:：]*$")
+_ATT_WORD = rf"[{_HAN_CHAR}·](?: ?[{_HAN_CHAR}·]){{1,5}}"
+_ATT_TAIL_CHARS_PHONE = frozenset("，,、:：")
+_ATT_TAIL_CHARS_LABEL = frozenset("，,、；;。.")
+_ATT_SKIP_TRAIL_CHARS = frozenset("，,、:：；;/／（(")
+_ATT_SKIP_SEP_CHARS = frozenset("，,、；;/／（(")
+# 词和号码（下面的标签）中间隔着一串已遮的联系人标记的：跳过标记，看标记前面那个词（"省科技厅
+# 张三处长 （这里隐去了联系人），（这里隐去了电话）"，见 _SKIPPED_CONTACT）。这个词要是整个词
+# （前面不是汉字）：长词的后几个字（"某某局高原测试数据服务站 （这里隐去了联系人）"的
+# "试数据服务站"）不算，不然会把"联系人："那一段从词中间截开（11/19 全部正文对比看到的）。
 # 紧挨在"电话：""联系电话："这类标签前面的那个词（"电力处 梁弢；联系电话：……"，11/2 Codex 审阅）
 # 词和标签之间要隔着标点或空格："储备课题技术电话""纪检监察组联系电话"这类和标签连在一起的
-# 是部门、事项名，不是姓名（本机库全量对比看到的）
-_ATT_BEFORE_LABEL = re.compile(rf"([{_HAN_CHAR}·](?: ?[{_HAN_CHAR}·]){{1,5}})[\s，,、；;。.]+$")
-_NAME_HEAD = re.compile(r"联\s*系\s*人|联\s*络\s*人|经\s*办\s*人|负\s*责\s*人|姓\s*名|填\s*表\s*人")
+# 是部门、事项名，不是姓名（本机库全量对比看到的）。
+_ATT_WORD_END = re.compile(rf"(?P<word>{_ATT_WORD})$")
+_ATT_SKIPPED_WORD_END = re.compile(rf"(?<![{_HAN_CHAR}·])(?P<word>{_ATT_WORD})$")
+
+
+def _att_before_word(line: str, end: int, *, before_label: bool) -> tuple[int, int] | None:
+    """在 line[:end] 末尾找号码或电话标签前的词，跳过任意长度的已遮联系人标记串。"""
+    pos = end
+    while pos > 0 and (line[pos - 1].isspace() or line[pos - 1] in _ATT_SKIP_TRAIL_CHARS):
+        pos -= 1
+    scan = pos
+    matched_skip = False
+    while scan > 0:
+        if line.endswith(_CONTACT_MARK, 0, scan):
+            scan -= len(_CONTACT_MARK)
+        elif line.endswith("[姓名已脱敏]", 0, scan):
+            scan -= len("[姓名已脱敏]")
+        else:
+            break
+        matched_skip = True
+        while scan > 0 and (line[scan - 1].isspace() or line[scan - 1] in _ATT_SKIP_SEP_CHARS):
+            scan -= 1
+    if matched_skip:
+        match = _ATT_SKIPPED_WORD_END.search(line, max(0, scan - 16), scan)
+        return None if match is None else (match.start("word"), match.end("word"))
+
+    trail_chars = _ATT_TAIL_CHARS_LABEL if before_label else _ATT_TAIL_CHARS_PHONE
+    wpos = end
+    while wpos > 0 and (line[wpos - 1].isspace() or line[wpos - 1] in trail_chars):
+        wpos -= 1
+    if before_label and wpos == end:
+        return None
+    match = _ATT_WORD_END.search(line, max(0, wpos - 16), wpos)
+    return None if match is None else (match.start("word"), match.end("word"))
+
+
+_NAME_HEAD = re.compile(
+    r"联\s*系\s*人|联\s*络\s*人|经\s*办\s*人|负\s*责\s*人|姓\s*名|填\s*表\s*人"
+    r"|帮\s*扶\s*对\s*象|结\s*对\s*对\s*象|帮\s*扶\s*户|结\s*对\s*户|帮\s*扶\s*人"
+    r"|结\s*对\s*干\s*部|帮\s*扶\s*干\s*部|帮\s*扶\s*责\s*任\s*人|户\s*主"
+)
 _BARE_NAME_LABEL = re.compile(
-    r"(?:联\s*系\s*人|联\s*络\s*人|经\s*办\s*人|负\s*责\s*人|姓\s*名)"
+    r"(?:联\s*系\s*人|联\s*络\s*人|经\s*办\s*人|负\s*责\s*人|姓\s*名"
+    r"|帮\s*扶\s*对\s*象|结\s*对\s*对\s*象|帮\s*扶\s*户|结\s*对\s*户|帮\s*扶\s*人"
+    r"|结\s*对\s*干\s*部|帮\s*扶\s*干\s*部|帮\s*扶\s*责\s*任\s*人|户\s*主)"
     r"(?:及其?(?:电话|手机|职务|联系方式))?\s*[:：]?"
 )
+_NON_PERSON_HEAD = re.compile(
+    r"日期|时间|编号|代码|序号|邮编|金额|经费|资金|数量|面积|产值|收入|利润"
+    r"|职务|职称|性别|年龄|学历|民族|籍贯|备注|地址|住址|单位|部门|机构|企业|公司"
+    r"|地区|城市|省份|区县|村名|帮扶村|属性|类别|类型"
+    r"|项目(?![ \t\u3000]*(?:负责人|联系人|联络人|经办人|填表人))"
+)
 _ONLY_PHONES = re.compile(rf"(?:{_PHONE}|[\s、/，,;；])+")
+_TARGET_CELL_SEP = re.compile(r"[\s、/，,;；]+")
+_CELL_AREA_OR_MOBILE = re.compile(r"0\d{2,3}[-－—–‐−‑]?\d{7,8}(?:(?:[-－]|转)\d{1,6})?|1[3-9]\d{9}")
+_CELL_LOCAL_PHONE = re.compile(r"[2-9]\d{6,7}(?:(?:[-－]|转)\d{1,6})?")
+_CELL_EXT = re.compile(r"(?:(?:[-－]|转)\d{1,6})?")
+
+
+def _is_contact_target_cell(head: str, value: str) -> bool:
+    """相邻格是否全部由电话/QQ/邮箱或对应标记组成（排除编号/日期列里的 7–8 位数字）。"""
+    stripped = value.strip()
+    if not stripped:
+        return False
+    normalized = _EMAIL_ANY.sub(EMAIL_MARK, stripped)
+    parts = [p for p in _TARGET_CELL_SEP.split(normalized) if p]
+    if not parts:
+        return False
+    for part in parts:
+        if part in (PHONE_MARK, QQ_MARK, EMAIL_MARK):
+            continue
+        if _EMAIL_ANY.fullmatch(part):
+            continue
+        if _CELL_AREA_OR_MOBILE.fullmatch(part):
+            continue
+        if (
+            _CELL_LOCAL_PHONE.fullmatch(part)
+            and not _NUMERIC_HEAD.search(head)
+            and not _DATE_DIGITS.fullmatch(part[:8])
+            and not _CODE_BEFORE.search(head)
+        ):
+            continue
+        return False
+    return True
+
+
 # 附件表格里常见、像姓名（常见姓氏开头的两个字）但不是姓名的词（本机库全量对比看到的）：
 # 金额单位（"总经费（万元）"）、"团队成员"
 _ATT_NOT_NAMES = frozenset(
@@ -3190,6 +3820,18 @@ _ATT_NOT_NAMES = frozenset(
         "预算",
         "定额",
         "基数",
+        "满族",
+        "蒙古族",
+        "低保户",
+        "脱贫户",
+        "贫困户",
+        "监测户",
+        "特困户",
+        "五保户",
+        "帮扶户",
+        "结对户",
+        "困难户",
+        "边缘户",
     }
 )
 # 少见姓的姓名（"丘珞珈""和文丹"，11/2 复测）：只在把握大的位置上不靠姓氏表认——"联系人：""姓名："
@@ -3200,6 +3842,7 @@ _NOT_NAME_WORDS = frozenset(
         "本人",
         "暂无",
         "待定",
+        "见正文",
         "见附件",
         "详见",
         "同上",
@@ -3249,6 +3892,38 @@ _NOT_NAME_WORDS = frozenset(
         "角色",
         "合计",
         "小计",
+        "低保户",
+        "残疾人户",
+        "特困户",
+        "五保户",
+        "建档立卡户",
+        "贫困户",
+        "脱贫户",
+        "监测户",
+        "脱贫不稳定户",
+        "边缘易致贫户",
+        "突发严重困难户",
+        "一般脱贫户",
+        "一般农户",
+        "困难户",
+        "边缘户",
+        "帮扶户",
+        "结对户",
+        "帮扶对象",
+        "结对对象",
+        "帮扶人",
+        "结对干部",
+        "帮扶干部",
+        "帮扶责任人",
+        "户主",
+        "属性",
+        "帮扶村",
+        "汉族",
+        "藏族",
+        "回族",
+        "土族",
+        "满族",
+        "蒙古族",
     }
 )
 _NAME_TAIL_UNITS = tuple(_UNIT_END_CHARS + "心司校县市省位")
@@ -3300,11 +3975,31 @@ def _before_contact(match: re.Match[str]) -> str:
 
 # 列名是"联系人""姓名"这类的格子，内容不超过这么多字才整格按姓名遮；长的（一段话）照 1–3 判断
 _NAME_CELL_MAX = 20
+_URL_CELL_CAP = 15
+
+
+def _cell_length(value: str) -> int:
+    """格子按字数量长短：与实际显示（display_text）同一顺序做邮箱替换、网址替换和括号/连续标记
+    整理，再统一计长：邮箱按两字算，联系人/电话标记按四字算，网址与已遮网址标记上限按 15 字算，
+    既保证短格照常遮姓名，又让带"（网址：…）"、连续网址或超长网址的格子两次调用结果一致。"""
+    value, weights = _hide_urls_with_weights(_hide_emails(value))
+    value, weights = _tidy_marks_with_url_weights(value, weights)
+    if weights:
+        it = iter(weights)
+        value = _URL_MARK_RE.sub(lambda _: "x" * next(it), value)
+    value = value.replace(EMAIL_MARK, "某某")
+    return len(_PAGE_MARK_ANY.sub("某某某某", value).strip())
+
+
+def _after_label_short(line: str) -> str:
+    """标签下一行量长短：邮箱先并成标记并按两个字算，和二次显示看到的一样；网址不缩。"""
+    return _short(_hide_emails(line)).replace(EMAIL_MARK, "某某")
 
 
 def _att_window(line: str, start: int) -> int:
-    """标签后面从 start 起，姓名只看到哪里为止：下一个"××："标签、句末、40 个字。"""
-    end = min(len(line), start + _ATT_WINDOW)
+    """标签后面从 start 起，姓名只看到哪里为止：下一个"××："标签、句末、40 个字（标记按两个字
+    算）。"""
+    end = _window_end(line, start, _ATT_WINDOW)
     for pattern in (_ATT_STOP, _ATT_FIELD):
         found = pattern.search(line, start, end)
         if found is not None:
@@ -3326,30 +4021,72 @@ def _mask_span(line: str, start: int, end: int, mark: str) -> str:
     return line[:start] + _mask_line(piece, tokens, mark) + line[end:]
 
 
+def _extend_before(line: str, ws: int, spans: list[tuple[int, int, str]]) -> None:
+    """从 ws 往前走过逗号/顿号/空格（以及已遮联系人标记），连遮前面并列的多个姓名。"""
+    pos = ws
+    while pos > 0:
+        sep_pos = pos
+        while sep_pos > 0 and line[sep_pos - 1] in "、，, \t\u3000":
+            sep_pos -= 1
+        if sep_pos == pos:
+            break
+        if line.endswith(_CONTACT_MARK, 0, sep_pos):
+            pos = sep_pos - len(_CONTACT_MARK)
+            continue
+        if line.endswith("[姓名已脱敏]", 0, sep_pos):
+            pos = sep_pos - len("[姓名已脱敏]")
+            continue
+        win_start = max(0, sep_pos - 64)
+        m = re.search(rf"(?<![{_HAN_CHAR}·])(?P<word>{_ATT_WORD})$", line[win_start:sep_pos])
+        if m is None:
+            break
+        tok = m.group("word")
+        if (
+            tok in _ROLE_WORDS
+            or tok in _NOT_NAME_WORDS
+            or not _att_name_token(tok)
+            or (new := _masked(tok, _CONTACT_MARK)) is None
+        ):
+            break
+        abs_start = win_start + m.start("word")
+        abs_end = win_start + m.end("word")
+        spans.append((abs_start, abs_end, _CONTACT_MARK))
+        if new != _CONTACT_MARK:
+            break
+        pos = abs_start
+
+
 def _mask_attachment_line(line: str, after_label: bool) -> str:
     """附件里的一行：按上面 1–3 遮姓名。after_label：上一行以"联系人："这类标签结尾。"""
     line = _mask_sure_names(line)
     spans: list[tuple[int, int, str]] = []
+    hh_line = _is_household_line(line)
     for label in _ATT_LABEL.finditer(line):
+        if hh_line and label.start() >= 6 and line.startswith(_CONTACT_MARK, label.start() - 6):
+            continue
         spans.append((label.end(), _att_window(line, label.end()), _CONTACT_MARK))
     for label in _EDITOR.finditer(line):
         spans.append((label.end(), _att_window(line, label.end()), _EDITOR_MARK))
-    if after_label and (_PHONE_ANY.search(line) or len(line.strip()) <= 8):
+    if after_label and (_PHONE_ANY.search(line) or len(_after_label_short(line.strip())) <= 8):
         spans.append((0, _att_window(line, 0), _CONTACT_MARK))
     for phone in _PHONE_ANY.finditer(line):
-        if phone.group(0) != PHONE_MARK and not _is_phone_number(line, phone):
+        if phone.group(0) not in _NUMBER_MARKS and not _is_phone_number(line, phone):
             # "金额：3000000元"：后面接金额单位、像日期、"编号"后面的数不是号码，
             # 前面的词不当姓名（11/3）
             continue
-        before = _ATT_BEFORE_PHONE.search(line, 0, phone.start())
+        before = _att_before_word(line, phone.start(), before_label=False)
         if before is not None:
-            spans.append((before.start(1), before.end(1), _CONTACT_MARK))
+            ws, we = before
+            spans.append((ws, we, _CONTACT_MARK))
+            _extend_before(line, ws, spans)
     for label in _PHONE_LABEL.finditer(line):
         # 标签前面紧挨着的"联系"是标签的一部分（"联系电话："），不算在词里
-        end = label.start() - 2 if line[: label.start()].endswith("联系") else label.start()
-        before = _ATT_BEFORE_LABEL.search(line, 0, end)
+        end = label.start() - 2 if line.endswith("联系", 0, label.start()) else label.start()
+        before = _att_before_word(line, end, before_label=True)
         if before is not None:
-            spans.append((before.start(1), before.end(1), _CONTACT_MARK))
+            ws, we = before
+            spans.append((ws, we, _CONTACT_MARK))
+            _extend_before(line, ws, spans)
     # 从后往前遮，前面的位置不变；重叠的只遮一次
     done = len(line)
     for start, end, mark in sorted(spans, reverse=True):
@@ -3362,15 +4099,50 @@ def _mask_attachment_line(line: str, after_label: bool) -> str:
     return _mask_sure_names(line)
 
 
-def _mask_attachment_names(text: str) -> str:
+def _mask_quote_line(line: str) -> str:
+    """显示原句里只遮紧跟标签/署名的姓名（排除 _ROLE_WORDS），避免整行放宽误遮政策正文。"""
+    line = _mask_sure_names(line)
+    spans: list[tuple[int, int, str]] = []
+    hh_line = _is_household_line(line)
+    for label in _ATT_LABEL.finditer(line):
+        if hh_line and label.start() >= 6 and line.startswith(_CONTACT_MARK, label.start() - 6):
+            continue
+        spans.append((label.end(), _att_window(line, label.end()), _CONTACT_MARK))
+    for label in _EDITOR.finditer(line):
+        spans.append((label.end(), _att_window(line, label.end()), _EDITOR_MARK))
+    done = len(line)
+    for start, end, mark in sorted(spans, reverse=True):
+        end = min(end, done)
+        if start < end:
+            piece = line[start:end]
+            tokens = [
+                w
+                for w in _CONTACT_SPLIT.split(piece)
+                if _att_name_token(w) and w not in _ROLE_WORDS
+            ]
+            line = line[:start] + _mask_line(piece, tokens, mark) + line[end:]
+            done = start
+    return _mask_sure_names(line)
+
+
+def _mask_quote_names(text: str) -> str:
+    return "\n".join(_mask_quote_line(line) for line in text.split("\n"))
+
+
+def _mask_attachment_names(text: str, *, mask_household: bool = True) -> str:
     """附件一段文字里的联系人姓名（按行判断，"联系人："写在行尾时看下一行）。"""
+    if mask_household:
+        text = _mask_household_lines(text, _CONTACT_MARK)
+    lines = text.split("\n")
     out = []
     after_label = False
-    for line in text.split("\n"):
+    for idx, line in enumerate(lines):
         if not line.strip():
             out.append(line)
             continue
         masked = _mask_attachment_line(line, after_label)
+        if idx + 1 < len(lines):
+            masked = _mask_line_before_phone(masked, lines[idx + 1])
         after_label = _LABEL_AT_END.search(line) is not None
         out.append(masked)
     return "\n".join(out)
@@ -3393,10 +4165,19 @@ def display_attachment_name(name: str) -> str:
     return name[: cut.start()].rstrip(" ;；,，") or name[: cut.start()]
 
 
+def _mask_display_names(text: str) -> str:
+    """显示层补遮号码后、认联系人姓名前，先隐去未脱敏邮箱与网址并整理标记，
+    再补遮漏掉的姓名，避免姓名紧贴网址或邮箱时首次漏遮、二次才遮，同时保留 QQ/电话标记供认姓名。"""
+    clean = _tidy_marks(
+        _hide_urls_keeping_marked_emails(_hide_raw_emails(_mask_phones(display_marks(text))))
+    )
+    return display_text(_mask_attachment_names(clean))
+
+
 def display_body_text(text: str) -> str:
     """正文给页面的写法：入库时已经按整行遮过联系人姓名，这里再按上面 1–4 补遮漏掉的
     （"电力处 梁弢；联系电话："，11/2 Codex 审阅），再走 display_text。"""
-    return display_text(_mask_attachment_names(_mask_phones(display_marks(text))))
+    return _mask_display_names(text)
 
 
 # 交给模型的正文（D-114 独立审阅）：协议写“发送前隐去其中的身份证号、手机号、电话、邮箱、
@@ -3410,6 +4191,7 @@ _TO_STORE_MARKS = (
     ("（这里隐去了邮箱）", "[邮箱已脱敏]"),
     ("（这里隐去了证件号）", "[身份证号已脱敏]"),
     ("（这里隐去了银行账号）", "[银行账号已脱敏]"),
+    ("（这里隐去了QQ号）", "[QQ号已脱敏]"),
 )
 
 
@@ -3417,61 +4199,142 @@ def model_body_text(text: str) -> str:
     """交给模型的正文：传入入库脱敏后的文字（redact_sensitive 的结果），按页面那套规则补遮，
     标记写成入库的写法。顺序和页面一样：先按整行遮联系人（_clean_reading_body 里那一道），再补遮
     号码、姓名，最后邮箱；页面上删按钮、并空行这些整理不做，段落位置和交给模型的文字对得上。
-    处理两次结果一样。"""
-    shown = _mask_contact_names(display_marks(text))
-    shown = _hide_emails(_mask_phones(_mask_attachment_names(_mask_phones(shown))))
+    再过一遍有时还会多遮（见 ai/model_text.py）：交给模型的文字用 model_text，过到不再变。"""
+    marked = display_marks(text)
+    hh = _mask_household_lines(marked, _CONTACT_MARK)
+    shown = _mask_contact_names(hh, mask_household=False)
+    phoned = _mask_phones(shown)
+    # 若 _mask_household_lines 未改动任何字符且其后步骤也未改动，则 _mask_attachment_names 开头的
+    # _mask_household_lines 面对的是同一个已验证无匹配的串，可直接跳过。
+    need_hh = not (hh == marked and phoned == marked)
+    shown = _hide_emails(_mask_phones(_mask_attachment_names(phoned, mask_household=need_hh)))
     for old, new in _TO_STORE_MARKS:
         shown = shown.replace(old, new)
     return shown
 
 
 def display_attachment_text(text: str) -> str:
-    """附件一段文字（不是表格的格子）给页面的写法：先补遮号码、再遮姓名，再走 display_text。"""
-    return display_text(_mask_attachment_names(_mask_phones(display_marks(text))))
+    """附件一段文字（不是表格的格子）给页面的写法：先补遮号码、再整理网址邮箱标记并遮姓名，
+    再走 display_text。"""
+    return _mask_display_names(text)
+
+
+def _is_household_row_name(
+    value: str, *, allow_unit_end: bool = False, allow_item_end: bool = False
+) -> bool:
+    """帮扶户/低保户表格行里，单个姓名格（含非常见姓氏的 2–4 字及带"·"的少数民族姓名）。"""
+    word = value.strip()
+    if not (
+        bool(_HOUSEHOLD_HAN_CELL.fullmatch(word))
+        and word not in _NOT_NAME_WORDS
+        and word not in _ATT_NOT_NAMES
+        and word not in _NOT_NAMES
+        and word not in _ROLE_WORDS
+        and _SENSITIVE_HOUSEHOLD.search(word) is None
+        and not word.endswith((*_HOUSEHOLD_NON_NAME_ENDS, "族", "户", "病", "级", "类", "型"))
+        and (
+            allow_item_end
+            or (word not in _HOUSEHOLD_ITEM_WORDS and not word.endswith(_HOUSEHOLD_ITEM_ENDS))
+        )
+    ):
+        return False
+    if word.endswith(_NAME_TAIL_UNITS):
+        return allow_unit_end
+    return True
 
 
 def display_attachment_row(cells: list[tuple[str, str]]) -> list[str]:
     """附件表格一行各格的内容（列名、内容都已按入库规则遮过号码）给页面的写法：遮联系人姓名后走
     display_text。列名本身照 display_text 给，由调用方处理。"""
     pairs = [(display_marks(head), _mask_phones(display_marks(value))) for head, value in cells]
-    # 电话列（列名是电话类）的格子，和左边一格只写着"联系方式：""电话"这类标签的格子（两列的
-    # "项目 | 内容"表，11/3 全库扫描），里面像号码的都遮
-    pairs = [
-        (
-            head,
-            _mask_local_numbers(value)
-            if _PHONE_HEAD.search(head)
-            or (i and _BARE_PHONE_LABEL.fullmatch(pairs[i - 1][1].strip()))
-            else value,
-        )
-        for i, (head, value) in enumerate(pairs)
-    ]
+    # 电话列（列名是电话类/联系人列）和 QQ 列的格子，以及左边一格只写着对应标签的格子
+    normalized: list[tuple[str, str]] = []
+    for i, (head, value) in enumerate(pairs):
+        prev = pairs[i - 1][1].strip() if i else ""
+        if (
+            _PHONE_HEAD.search(head)
+            or (_NAME_HEAD.search(head) and not _NUMERIC_HEAD.search(head))
+            or (i and (_BARE_PHONE_LABEL.fullmatch(prev) or _BARE_NAME_LABEL.fullmatch(prev)))
+        ):
+            value = _mask_local_numbers(value)
+        if (_QQ_HEAD.search(head) and not _NON_QQ_NUMERIC_HEAD.search(head)) or (
+            i and _BARE_QQ_LABEL.fullmatch(prev)
+        ):
+            value = _mask_qq_numbers(value)
+        normalized.append((head, value))
+    pairs = normalized
+    row_has_household = any(
+        len(v.strip()) <= 30
+        and not any(p in v for p in "。！？")
+        and _SENSITIVE_HOUSEHOLD.search(v)
+        for _, v in pairs
+    )
+    hh_targets = _household_row_targets([v.strip() for _, v in pairs]) if row_has_household else {}
     out = []
     for i, (head, value) in enumerate(pairs):
         previous = pairs[i - 1][1].strip() if i else ""
         by_head = _NAME_HEAD.search(head)
         named = by_head or (previous and _BARE_NAME_LABEL.fullmatch(previous))
-        if by_head and _sure_name_word(value.strip().replace(" ", "")):
+        explicit_head = bool(by_head or re.search(r"对象|主", head))
+        if (
+            row_has_household
+            and not _NON_PERSON_HEAD.search(head)
+            and _is_household_row_name(
+                value,
+                allow_unit_end=explicit_head or (not head.strip() and i in hh_targets),
+                allow_item_end=explicit_head,
+            )
+            and (
+                explicit_head
+                or (
+                    not head.strip()
+                    and i in hh_targets
+                    and (
+                        hh_targets[i]
+                        or _person(value.strip())
+                        or len(value.strip()) == 2
+                        or "·" in value.strip()
+                    )
+                )
+            )
+        ):
+            masked = value.replace(value.strip(), _CONTACT_MARK)
+        elif by_head and _sure_name_word(value.strip().replace(" ", "")):
             # 列名是"姓名""联系人"这类、整格就是一个 2–3 字的名字：不看姓氏表也遮
             # （"和文丹"，11/2 复测）。只看列名，不看"上一格写着姓名"：空白表格
             # "姓名 | 性别 | 年龄"里的栏目名不是名字（11/2 独立审阅）
             masked = value.replace(value.strip(), _CONTACT_MARK)
-        elif named and len(value.strip()) <= _NAME_CELL_MAX:
-            # 列名是"联系人""姓名"这类，或者上一格只写着"联系人"：这一格像姓名的都遮
-            masked = _mask_span(value, 0, len(value), _CONTACT_MARK)
+        elif named and _cell_length(value) <= _NAME_CELL_MAX:
+            # 列名是"联系人""姓名"这类，或者上一格只写着"联系人"：这一格像姓名的都遮；
+            # 先按与 _cell_length / display_text 一致的边界隐去邮箱、网址并整理标记，
+            # 避免"张三a.cn"这类姓名紧贴网址时首次漏遮、二次才遮；
+            # 前后各跑一次 _mask_sure_names，使短网址跨阈值切到长格路径时首轮即与长格一致
+            clean = _tidy_marks(_hide_urls(_hide_emails(value)))
+            sure = _mask_sure_names(clean)
+            masked = _mask_sure_names(_mask_span(sure, 0, len(sure), _CONTACT_MARK))
         else:
-            masked = _mask_attachment_names(value)
-            following = pairs[i + 1][1].strip() if i + 1 < len(pairs) else ""
-            if following and _ONLY_PHONES.fullmatch(following):
-                # 下一格只有号码：这一格整格像姓名就遮（"信推处 | 徐丽萍 | （这里隐去了电话）"）
+            # 长格及非联系人列同样先隐去未脱敏邮箱与网址并整理标记，
+            # 避免"电话：（这里隐去了网址）李四a.cn"这类姓名紧贴网址/邮箱时首次漏遮、二次才遮
+            clean = _tidy_marks(_hide_urls_keeping_marked_emails(_hide_raw_emails(value)))
+            masked = _mask_attachment_names(clean)
+            adj = (
+                i + 1 < len(pairs) and _is_contact_target_cell(pairs[i + 1][0], pairs[i + 1][1])
+            ) or (i > 0 and _is_contact_target_cell(pairs[i - 1][0], pairs[i - 1][1]))
+            if adj and not _NON_PERSON_HEAD.search(head):
+                # 相邻格只有电话/QQ/邮箱或对应标记：这一格整格像姓名就遮
                 word = value.strip().replace(" ", "")
-                if word and _att_name_token(word) and _masked(word, _CONTACT_MARK) == _CONTACT_MARK:
+                if (
+                    word
+                    and _att_name_token(word)
+                    and word not in _NOT_NAME_WORDS
+                    and _masked(word, _CONTACT_MARK) == _CONTACT_MARK
+                ):
                     masked = value.replace(value.strip(), _CONTACT_MARK)
         out.append(display_text(masked))
     # 同一行里已经有遮掉的联系人或电话（表头没写"电话"的联系人表，11/3 独立审阅）：
     # 单独一个号码的格子也遮；列名是金额、数量、编号、日期这类的不算
     # 左边一格是单位名（"某某局 | 号码 | 地址"这样没写列名的通讯录表）的也遮
-    marked_row = any(_CONTACT_MARK in v or PHONE_MARK in v for v in out)
+    marked_row = any(_CONTACT_MARK in v or PHONE_MARK in v or QQ_MARK in v for v in out)
     for i, (head, value) in enumerate(pairs):
         single = _SINGLE_PHONE_CELL.fullmatch(value.strip())
         if single is None or _NUMERIC_HEAD.search(head):
@@ -4268,7 +5131,7 @@ def _limit_lookup(request: Request) -> None:
 @router.get("/lists/lookup")
 def lookup_lists(
     request: Request,
-    session: SessionDep,
+    session: Annotated[Session, Depends(get_session)],
     q: Annotated[
         str,
         Query(min_length=2, max_length=100, description="企业全称（也认统一社会信用代码）"),
@@ -4283,6 +5146,17 @@ def lookup_lists(
     输入像个人姓名的返回 422。coverage 是已收录的名单范围，查不到时据此说明。
     """
     _limit_lookup(request)
+    # 限流之后才碰数据库：被拒的请求（429，参数不对的 422 进不了函数体）不借连接。先设快照，再像
+    # 别的接口一样看规则列（SessionDep 做的事），这条查询也在快照里；整次请求按这时查到的认
+    _repeatable_read(session)
+    rules = _REQUEST_RULES_COMPLETE.set(note_rules_complete(session))
+    try:
+        return _lookup_lists(session, q)
+    finally:
+        _REQUEST_RULES_COMPLETE.reset(rules)
+
+
+def _lookup_lists(session: Session, q: str) -> dict:
     query = normalize_name(q)
     # 像个人姓名的输入（2–4 个汉字、不含机构用词，企业简称如"海尔"也在内）不做精确比对，
     # 只列名称包含它的企业和机构全称供选；一个候选也没有就照旧拒绝。
@@ -4320,7 +5194,14 @@ def lookup_lists(
     similar: list[dict] = []
     key = candidate_key(query)
     if not person and len(query) >= 4 and not query.isascii() and len(key) >= 2:
-        names = session.execute(
+        # 先只在名称索引里按名称顺序一页一页找出包含前 4 个字的名称（names_containing），再按这一页
+        # 的名称精确取条目，凑够 500 个就停；两页还不够（公开的名称太稀）就照改前一条查询做完：以前
+        # 两头带通配符的 LIKE 连着文件表把整张条目表扫一遍，每次查名单都要 1 秒以上。
+        # 取按名称排在前面的 500 个。原来的写法没写 ORDER BY，MySQL 文档也不保证分组后的顺序；实际上
+        # MySQL 8.0 对带 COUNT(DISTINCT) 的分组从不用临时表，总是先按名称排好再分组，输出就是名称
+        # 顺序（12/06 本机实测：不让走名称索引、再加 SQL_SMALL_RESULT 要它用临时表也一样；不带
+        # DISTINCT 的才改用临时表、输出不按名称）。这里把这个顺序明确写出来。
+        every = (
             select(
                 ListEntry.normalized_name,
                 func.min(ListEntry.name),
@@ -4335,8 +5216,18 @@ def lookup_lists(
                 ListEntry.normalized_name != query,
             )
             .group_by(ListEntry.normalized_name)
-            .limit(500)
-        ).all()
+            .order_by(ListEntry.normalized_name)
+        )
+        names = []
+        for page in names_containing(session, key[:4]):
+            if page is None:
+                names = session.execute(every.limit(500)).all()
+                break
+            names += session.execute(
+                every.where(ListEntry.normalized_name.in_(page)).limit(500 - len(names))
+            ).all()
+            if len(names) >= 500:
+                break
         similar = sorted(
             (
                 {"name": name, "lists": n}
@@ -4371,18 +5262,23 @@ def _lookup_coverage(session: Session) -> dict[str, Any]:
     current = _time.monotonic()
     if cached and cached[0] == revision and current - cached[1] < LOOKUP_COVERAGE_TTL:
         return dict(cached[2])
-    # 收录份数和查名单页下方"比对范围"（名单看板的统计，小程序把各类型的份数加起来）是同一个数，
-    # 直接用那份统计：同一通知的几个网址归并成一份（youju.dedup，查名单结果也是这样只列一次），只算
-    # 读出了企业名称的。以前这里按文件编号数，归并在一起的两个网址都解析出条目时多算一份（11/2 完整
-    # 测试第 6 条："已收录的 231 份名单中未找到"，下方"能查的名单 230 份"）
-    stats = list_board_report(session, days=30, page=1, size=1)["stats"]
-    lists_total = sum(item["lists"] for item in stats["by_type"])
-    since = session.scalar(
-        select(func.min(Document.publish_date))
-        .select_from(ListEntry)
-        .join(Document, Document.id == ListEntry.document_id)
-        .join(Source, Source.id == Document.source_id)
-        .where(Source.rights_level == 1, available_condition(), list_title_allowed())
+    listed = _documents_with_entries(session)
+    lists_total = _lookup_lists_total(session, revision, listed)
+    # 有条目的文件里最早的发布日期：只在有条目的文件里取（和把每条条目连上文件再取最小值一样），
+    # 12/06 本机按线上规模从 1.6 秒降到几毫秒
+    since = (
+        session.scalar(
+            select(func.min(Document.publish_date))
+            .join(Source, Source.id == Document.source_id)
+            .where(
+                Document.id.in_(listed),
+                Source.rights_level == 1,
+                available_condition(),
+                list_title_allowed(),
+            )
+        )
+        if listed
+        else None
     )
     unread, partial = _unread_lists(session)
     updated = sources_updated_at(session)
@@ -4400,9 +5296,77 @@ def _lookup_coverage(session: Session) -> dict[str, Any]:
     return dict(coverage)
 
 
+def _named_list_groups(session: Session, listed: list[int]) -> set[int]:
+    """读出了企业名称的名单归并组（主文件编号）：组里至少有一条规范化名称不空、所在文件符合
+    _entry_document_filters 的条目。和 _list_entry_counts 的键是同一个集合（同样的条件，同样按
+    生效的归并关系归到主文件），但不数企业：按文件看"有没有"，几十毫秒；数企业要把全部条目
+    排序去重（12/06 本机按线上规模 1 秒以上）。listed 是
+    _documents_with_entries 的结果。"""
+    if not listed:
+        return set()
+    named = list(
+        session.scalars(
+            select(Document.id)
+            .join(Source, Source.id == Document.source_id)
+            .where(
+                Document.id.in_(listed),
+                *_entry_document_filters(),
+                select(ListEntry.id)
+                .where(
+                    ListEntry.document_id == Document.id,
+                    func.char_length(ListEntry.normalized_name) > 0,
+                )
+                .exists(),
+            )
+        )
+    )
+    mapping = canonical_ids(session, named)
+    return {mapping.get(doc_id, doc_id) for doc_id in named}
+
+
+def _lookup_lists_total(session: Session, revision: tuple, listed: list[int]) -> int:
+    """查名单的收录份数（"已收录的 N 份名单中未找到"）。
+
+    和查名单页下方"比对范围"（名单看板的统计，小程序把各类型的份数加起来）是同一个数：同一通知的
+    几个网址归并成一份（youju.dedup，查名单结果也是这样只列一次），只算读出了企业名称的。以前这里
+    按文件编号数，归并在一起的两个网址都解析出条目时多算一份（11/2 完整测试第 6 条："已收录的
+    231 份名单中未找到"，下方"能查的名单 230 份"）。
+
+    取法和名单看板一样，只是不为这一个数重算整个看板（读全部名单的正文、把全部条目排序去重，
+    数据刚推完、缓存都失效时，查名单的时间大半花在这里）：看板统计有缓存（list_board_report
+    同一个键）就直接加；没有就数看板的名单行（_list_board_payload 的 rows）里，归并组读出了企业
+    名称的——企业数有缓存（_list_entry_counts 同一个版本）就看它的键，没有就用
+    _named_list_groups。
+
+    没有缓存时只算这个数，不再顺带把整份看板、企业数存进缓存。数据版本管到的改动（重新解析、
+    人工定类型、下架、归并）两边都马上重算，和以前一样；版本管不到的少见改动（如来源公开级别）
+    以前看板会沿用查名单当时顺带算的那份（最多 5 分钟），现在看板自己算，只会更新，不会更旧。"""
+    key = (30, None, "", "", now().astimezone(_TZ).date(), revision)
+    board = _REPORT_CACHE.get(key)
+    if board and _time.monotonic() - board[0] < REPORT_CACHE_TTL:
+        return sum(item["lists"] for item in board[1]["stats"]["by_type"])
+    counts = _LIST_COUNTS.get("all")
+    if (
+        counts
+        and counts[0] == (revision, list_count_revision(session))
+        and _time.monotonic() - counts[1] < LIST_COUNTS_TTL
+    ):
+        named = set(counts[2])
+    else:
+        named = _named_list_groups(session, listed)
+    rows = session.scalars(_base().where(_kind_is(["名单"])).with_only_columns(Document.id))
+    return sum(1 for doc_id in rows if doc_id in named)
+
+
 def _unread_lists(session: Session) -> tuple[int, int]:
     """公开的名单文件里，没读出企业名称的份数（扫描件、旧格式、表格没认出来、详情取不到）、
-    只读了前面一部分的份数（PDF 超过页数上限）。"""
+    只读了前面一部分的份数（PDF 超过页数上限）。
+
+    只在有解析记录的文件里判断（先取这些编号；连解析记录本来就只连得上这些，结果不变）：
+    数据库有时会先把全部文件逐个比标题排除词，12/06 本机按线上规模一次要 1.3 秒，这样几十毫秒。"""
+    parsed = list(session.scalars(select(ListParse.document_id).distinct()))
+    if not parsed:
+        return 0, 0
     has_entries = (
         select(ListEntry.id).where(ListEntry.document_id == ListParse.document_id).exists()
     )
@@ -4411,6 +5375,7 @@ def _unread_lists(session: Session) -> tuple[int, int]:
         .join(Document, Document.id == ListParse.document_id)
         .join(Source, Source.id == Document.source_id)
         .where(
+            Document.id.in_(parsed),
             Source.rights_level == 1,
             available_condition(),
             or_(Document.kind_override.is_(None), Document.kind_override == "名单"),

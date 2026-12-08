@@ -4,7 +4,9 @@
 其余单元格脱敏（手机号、身份证、邮箱、银行账号、电话、联系人姓名）后截到 40 字，只发前 10 行。
 """
 
-from youju.crawler.detail import redact_sensitive
+import re
+
+from youju.ai.model_text import model_text
 from youju.lists.rules import is_person_query, valid_org_name
 
 from .client import ChatClient
@@ -28,6 +30,27 @@ PERSON_HEADERS = (
     "电子邮件",
     "联系方式",
     "住址",
+    "帮扶对象",
+    "结对对象",
+    "帮扶户",
+    "结对户",
+    "户主",
+    "帮扶人",
+    "结对干部",
+    "帮扶干部",
+    "帮扶责任人",
+    "填表人",
+    "经办人",
+    "联络人",
+    "QQ",
+    "qq",
+    "Qq",
+    "ＱＱ",
+)
+
+_HOUSEHOLD_SUFFIX = re.compile(
+    r"[（(][^（）()]{0,20}(?:低保户|残疾人户|特困户|五保户|建档立卡户|贫困户|脱贫户|监测户"
+    r"|脱贫不稳定户|边缘易致贫户|突发严重困难户)[^（）()]{0,20}[）)]$"
 )
 
 _SYSTEM = """你是政府名单表格分析助手。必须只返回 JSON 对象。
@@ -37,8 +60,8 @@ reason 是不超过 40 字的简短理由。返回格式：{"column": 0, "reason
 
 
 def _text(value: object) -> str:
-    """按隐私要求脱敏并限制单元格长度。"""
-    return redact_sensitive(str(value) if value is not None else "")[:40]
+    """按隐私要求脱敏（model_text，D-114）并限制单元格长度。"""
+    return model_text(str(value) if value is not None else "")[:40]
 
 
 def _mostly_person_names(rows: list[list[str]], index: int) -> bool:
@@ -48,7 +71,9 @@ def _mostly_person_names(rows: list[list[str]], index: int) -> bool:
         for row in rows
         if index < len(row) and row[index] is not None and str(row[index]).strip()
     ][:10]
-    return bool(values) and sum(is_person_query(v) for v in values) * 2 >= len(values)
+    return bool(values) and sum(
+        is_person_query(_HOUSEHOLD_SUFFIX.sub("", v).strip() or v) for v in values
+    ) * 2 >= len(values)
 
 
 def pick_name_column(
@@ -71,7 +96,8 @@ def pick_name_column(
     if not kept:
         return None
 
-    kept_headers = [normalized_headers[i] for i in kept]
+    # 表头也按隐私要求遮（缺表头时第一行数据就是表头，"张某 0123-8765…"原样发过去过）
+    kept_headers = [_text(normalized_headers[i]) for i in kept]
     sample_rows: list[list[str]] = []
     for row in rows:
         values = [_text(row[i] if i < len(row) else "") for i in kept]

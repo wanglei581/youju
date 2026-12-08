@@ -115,6 +115,7 @@ def test_db_upgrade_alerts_and_still_succeeds_when_the_database_is_ahead(monkeyp
 
 def test_repost_signals_database_downgrade_and_upgrade(db_engine):
     from alembic import command
+    from alembic.script import ScriptDirectory
     from sqlalchemy import inspect, text
 
     from youju.migrations import alembic_config
@@ -123,7 +124,10 @@ def test_repost_signals_database_downgrade_and_upgrade(db_engine):
 
     config = alembic_config(TEST_DB_URL)
     try:
-        command.downgrade(config, "0053")
+        # 0054 接在哪个版本后面（合并时随 main 改 down_revision，测试不用跟着改）
+        command.downgrade(
+            config, ScriptDirectory.from_config(config).get_revision("0054").down_revision
+        )
         assert "repost_signals" not in inspect(db_engine).get_table_names()
         # 迁移前已有的文件：升级时补一行"处理过"的标记（同步据此放行，不然老文件会被扣住）
         with db_engine.begin() as conn:

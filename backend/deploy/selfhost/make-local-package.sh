@@ -3,7 +3,8 @@
 #   local/
 #     setup-wsl.ps1、setup-wsl.sh        一键安装（WSL 方式，推荐；不要 Docker Desktop）
 #     setup.ps1                           一键安装（Docker Desktop 方式，要 Windows 11 23H2 以上）
-#     set-secret.sh、carry-takedowns.sh    录密钥（同步密钥等）、首发前搬家带下架清单（手册第六节）
+#     set-secret.sh、set-config.sh        录密钥（同步密钥、后台 AI 密钥等）、录后台 AI 的线路和模型
+#     carry-takedowns.sh                  首发前搬家带下架清单（手册第六节）
 #     docker-compose.yml、env.example、mysql.cnf
 #     source/                             程序源码（只有构建镜像要用的文件）
 #     youju-sync-export.jsonl.gz          （可选）起步用的公开数据
@@ -22,7 +23,7 @@ pkg="$work/local"
 rm -rf "$work"
 mkdir -p "$pkg/source"
 for name in setup-wsl.ps1 setup-wsl.sh setup.ps1 docker-compose.yml env.example mysql.cnf \
-  set-secret.sh carry-takedowns.sh; do
+  set-secret.sh set-config.sh carry-takedowns.sh; do
   git -C "$root" show "HEAD:backend/deploy/selfhost/local/$name" > "$pkg/$name"
 done
 # 只放构建镜像要用的文件（和根目录 .dockerignore 的白名单一致）
@@ -30,6 +31,10 @@ git -C "$root" archive HEAD Dockerfile .dockerignore backend/pyproject.toml back
   backend/README.md backend/alembic.ini backend/alembic backend/src backend/deploy "docs/数据来源" \
   | tar -x -C "$pkg/source"
 echo "$sha" > "$pkg/source/VERSION"
+# 完整提交号写进镜像（youju/version.py 读）：电脑导出的公开快照靠它记代码版本，团队的 Mac 迁移版本不同时
+# 才能检出同一版代码导入（tools/team/fresh-test-db.sh）
+python3 -I "$root/tools/release/write_build.py" --revision HEAD \
+  --output "$pkg/source/backend/src/youju/_build.json" > /dev/null
 if [ "${2:-}" != "" ]; then
   python3 -I - "$2" "$pkg/source/backend/alembic/versions" <<'EOF'
 import ast
