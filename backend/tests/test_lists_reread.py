@@ -682,6 +682,23 @@ def _fields(rows) -> list[tuple[str, str | None, str | None, str | None]]:
     return [(e.name, e.credit_code, e.sequence, e.region) for e in parse_table_rows(rows)]
 
 
+def test_second_pass_section_rows_with_spaces() -> None:
+    """分节行里的家数、编号中间有空格（"共 2 家""一 、"）：去掉空格再认，照样是分节行——不把"合作
+    院校"一列当成新的名称列，原来的信用代码列照用（agy 审阅 12/08 第十二轮）。"""
+    code = "91330ABCDEFGHJKLMD"
+    for section in (["一、参赛企业", "共 2 家", ""], ["一 、", "参赛企业", ""]):
+        rows = [
+            ["合作院校", "承担单位", "统一社会信用代码"],
+            section,
+            ["示例丙大学", "示例甲科技有限公司", code],
+            ["示例丁大学", "示例乙有限公司", ""],
+        ]
+        assert _fields(rows) == [
+            ("示例甲科技有限公司", code, None, None),
+            ("示例乙有限公司", None, None, None),
+        ]
+
+
 def test_second_pass_section_rows_keep_columns() -> None:
     """分节行（名称列上写着"参赛企业"，别的格空着或只是"一、"这种编号）不是表头：原来的信用代码、
     地区、序号列照旧用，靠信用代码才算机构的"……经营部"照样读出；分节行出现几次都一样；"读出过
@@ -898,6 +915,42 @@ def test_second_pass_web_header_spanning_two_rows() -> None:
     )
     assert [e.name for e in parser.parse_html_tables(two_groups)] == ["示例甲科技有限公司"]
     assert _names([["承担单位", "类别"], ["姓名", "职称"], ["示例甲科技有限公司", "企业"]]) == []
+    # "承担单位"跨两列、下面分"名称""地址"，"项目负责人"下面分"姓名""电话"：第二行名称列上是"名称"
+    # 这种表头字，是表头的第二行，照读（正确性审阅 12/08 第十二轮）；是"所在单位"这种别的表才有的
+    # 表头字的（个人名单里人的单位）不读
+    split = (
+        '<table><tr><td rowspan="2">序号</td><td colspan="2">承担单位</td>'
+        '<td colspan="2">项目负责人</td></tr>'
+        "<tr><td>{}</td><td>地址</td><td>姓名</td><td>电话</td></tr>"
+        "<tr><td>1</td><td>示例甲科技有限公司</td><td>示例地址</td><td>示例人员</td>"
+        "<td>示例号码</td></tr></table>"
+    )
+    assert [e.name for e in parser.parse_html_tables(split.format("名称"))] == [
+        "示例甲科技有限公司"
+    ]
+    assert [e.name for e in parser.parse_html_tables(split.format("所在单位"))] == []
+    # 带"序号"的表头紧跟着、名称列上空着的行是两行的表头的第二行（"联合体成员"下面分"建设单位"
+    # "运营单位"），不另起表头，照旧读"牵头单位"一列（合规审阅 12/08 第十二轮）
+    consortium = [
+        ["序号", "牵头单位", "联合体成员", ""],
+        ["", "", "建设单位", "运营单位"],
+        ["1", "示例甲科技有限公司", "示例乙建设有限公司", "示例丙运营有限公司"],
+    ]
+    assert _names(consortium) == ["示例甲科技有限公司"]
+    # 名称列上有字的（"项目名称"）不是第二行：下面几行在它的第二遍名称列上有机构名称的，照旧另起表头
+    restart = [
+        ["序号", "承担单位", "备注"],
+        ["", "项目名称", "建设单位"],
+        ["1", "示例项目", "示例甲科技有限公司"],
+    ]
+    assert _names(restart) == ["示例甲科技有限公司"]
+    # 不带"序号"的"表头"可能是标题行（"参赛企业"），紧跟着的才是真表头：照旧另起表头
+    title = [
+        ["参赛企业", ""],
+        ["", "建设单位", "运营单位"],
+        ["1", "示例乙建设有限公司", "示例丙运营有限公司"],
+    ]
+    assert _names(title) == ["示例乙建设有限公司"]
     # 不是网页的表照旧：紧跟着的"姓名|所在单位"名称列上有字，是别的表的表头，后面先不读，不把人的
     # 单位记成上榜（正确性审阅 12/08 第十一轮：按格数认第二行时这里读错）
     for person in (["示例人员", "示例丙大学", "教授"], ["示例人员", "示例丙大学", "", ""]):
@@ -913,6 +966,51 @@ def test_second_pass_web_merged_cells_in_data_rows(monkeypatch) -> None:
         '<table><tr><td colspan="2">甲</td><td rowspan="2">乙</td></tr><tr><td>丙</td></tr></table>'
     )
     assert list(parser._expanded_rows(table)) == [["甲", "", "乙"], ["丙", "", ""]]
+    # 又跨行又跨列、跨三行的格：下面每行都补上它占的几列，跨完了的下一行不补
+    table = parser.html.fromstring(
+        '<table><tr><td colspan="2" rowspan="3">甲</td><td>乙</td></tr>'
+        "<tr><td>丙</td></tr><tr><td>丁</td></tr><tr><td>戊</td></tr></table>"
+    )
+    assert list(parser._expanded_rows(table)) == [
+        ["甲", "", "乙"],
+        ["", "", "丙"],
+        ["", "", "丁"],
+        ["戊"],
+    ]
+    # 跨列的格压住了上面跨行的格（乱写的表，两格叠在一起）：那一格这一行也算占过了，再往下按两格里
+    # 长的算（agy 审阅 12/08 第十二轮）
+    table = parser.html.fromstring(
+        '<table><tr><td>甲</td><td rowspan="3">乙</td></tr><tr><td colspan="2">丙</td></tr>'
+        "<tr><td>丁</td></tr><tr><td>戊</td></tr></table>"
+    )
+    assert list(parser._expanded_rows(table)) == [["甲", "乙"], ["丙", ""], ["丁", ""], ["戊"]]
+    overlap = (
+        "<table><tr><td>序号</td><td>推荐单位</td><td>承担单位</td></tr>"
+        '<tr><td>1</td><td rowspan="2">示例甲大学</td><td>示例甲科技有限公司</td></tr>'
+        '<tr><td colspan="3">第二批</td></tr>'
+        "<tr><td>2</td><td>示例乙大学</td><td>示例乙有限公司</td></tr></table>"
+    )
+    assert [e.name for e in parser.parse_html_tables(overlap)] == [
+        "示例甲科技有限公司",
+        "示例乙有限公司",
+    ]
+    # 表里套着表的：各张表各自展开，行的先后和原来读的一样（外面那行的格带着里面那张表的字）
+    table = parser.html.fromstring(
+        '<table><tr><td rowspan="2">甲</td><td><table><tr><td rowspan="2">乙</td><td>丙</td></tr>'
+        "<tr><td>丁</td></tr></table></td></tr><tr><td>戊</td></tr></table>"
+    )
+    assert list(parser._expanded_rows(table)) == [
+        ["甲", "乙丙丁"],
+        ["乙", "丙"],
+        ["", "丁"],
+        ["", "戊"],
+    ]
+    # 一格跨很多列（1000 列）：一行最多展开到 _MAX_COLUMNS 列，再往右的不要；colspan="0" 和浏览器
+    # 一样按 1 列
+    table = parser.html.fromstring('<table><tr><td colspan="1000">甲</td><td>乙</td></tr></table>')
+    assert list(parser._expanded_rows(table)) == [["甲"] + [""] * 255]
+    table = parser.html.fromstring('<table><tr><td colspan="0">甲</td><td>乙</td></tr></table>')
+    assert list(parser._expanded_rows(table)) == [["甲", "乙"]]
     merged = (
         "<table><tr><td>地市</td><td>序号</td><td>{}</td><td>合作单位</td></tr>"
         '<tr><td rowspan="2">示例市</td><td>1</td><td>示例甲科技有限公司</td><td>示例丙大学</td></tr>'
@@ -949,19 +1047,74 @@ def test_second_pass_web_merged_cells_in_data_rows(monkeypatch) -> None:
         ("示例乙有限公司", None),
         ("示例丙有限公司", "示例县"),
     ]
-    # 表里套着表的不展开：里面那张表的行也算在外面这张表里，外面跨行的格不能补到里面的行上
+    # 合并掉的格还留在网页里、只是不显示（display:none）的：不占列，和浏览器里看到的一样（合规审阅
+    # 12/08 第十二轮：按占列算，第 2 行把右边一列的合作单位记成上榜）
+    hidden = (
+        "<table><tr><td>地市</td><td>合作单位</td><td>牵头单位</td></tr>"
+        '<tr><td rowspan="2">示例市</td><td>示例丙大学</td><td>示例甲科技有限公司</td></tr>'
+        '<tr><td style="{}"></td><td>示例丁大学</td><td>示例乙有限公司</td></tr></table>'
+    )
+    for style in ("display:none", "color: red; DISPLAY : None;"):
+        assert [e.name for e in parser.parse_html_tables(hidden.format(style))] == [
+            "示例甲科技有限公司",
+            "示例乙有限公司",
+        ]
+    # 跨行的格只跨到这一组（thead、tbody、tfoot）的最后，下一组从头排（和浏览器一样）："序号"写了跨
+    # 两行、下面的行却在 tbody 里的，tbody 的行不往右挪；rowspan="0" 也只跨到这一组的最后
+    groups = parser.html.fromstring(
+        '<table><thead><tr><th rowspan="2">序号</th><th>承担单位</th></tr></thead>'
+        "<tbody><tr><td>1</td><td>示例甲科技有限公司</td></tr>"
+        '<tr><td rowspan="0">示例市</td><td>乙</td></tr><tr><td>丙</td></tr><tr><td>己</td></tr>'
+        "</tbody>"
+        "<tbody><tr><td>丁</td><td>戊</td></tr></tbody></table>"
+    )
+    assert list(parser._expanded_rows(groups)) == [
+        ["序号", "承担单位"],
+        ["1", "示例甲科技有限公司"],
+        ["示例市", "乙"],
+        ["", "丙"],
+        ["", "己"],
+        ["丁", "戊"],
+    ]
+    thead = (
+        '<table><thead><tr><th rowspan="2">序号</th><th>承担单位</th></tr></thead>'
+        "<tbody><tr><td>1</td><td>示例甲科技有限公司</td></tr></tbody></table>"
+    )
+    assert [e.name for e in parser.parse_html_tables(thead)] == ["示例甲科技有限公司"]
+    # 表里套着表的：各张表各自展开，外面跨行的格不补到里面的行上
     nested = (
         '<table><tr><td rowspan="2">示例栏目</td><td><table>'
         "<tr><td>序号</td><td>承担单位</td></tr><tr><td>1</td><td>示例甲科技有限公司</td></tr>"
         "</table></td></tr><tr><td>其他</td></tr></table>"
     )
     assert [e.name for e in parser.parse_html_tables(nested)] == ["示例甲科技有限公司"]
-    # 展开以后超了预算的（一格跨 300 列）：整份用没展开的行读，不报错
-    wide = (
-        '<table><tr><td>序号</td><td>承担单位</td><td colspan="300">备注</td></tr>'
-        "<tr><td>1</td><td>示例甲科技有限公司</td><td>重点</td></tr></table>"
+    # 正文排在排版用的表里：里面那张表的"类别"跨两行、表头跨两行的，照样展开（两位独立审阅 12/08
+    # 第十二轮：以前套着表的不展开，第 2 行把参与单位记成上榜，两行的表头整表不读）
+    layout = "<table><tr><td>示例栏目</td></tr><tr><td><table>{}</table></td></tr></table>"
+    category = (
+        "<tr><td>序号</td><td>类别</td><td>牵头单位</td><td>参与单位</td></tr>"
+        '<tr><td>1</td><td rowspan="2">示例类</td>'
+        "<td>示例甲科技有限公司</td><td>示例丙大学</td></tr>"
+        "<tr><td>2</td><td>示例乙有限公司</td><td>示例丁大学</td></tr>"
     )
-    assert [e.name for e in parser.parse_html_tables(wide)] == ["示例甲科技有限公司"]
+    two_rows = (
+        '<tr><td rowspan="2">序号</td><td rowspan="2">承担单位</td><td colspan="2">联系人</td></tr>'
+        "<tr><td>姓名</td><td>电话</td></tr>"
+        "<tr><td>1</td><td>示例甲科技有限公司</td><td>示例人员</td><td>示例号码</td></tr>"
+        "<tr><td>2</td><td>示例乙有限公司</td><td>示例人员</td><td>示例号码</td></tr>"
+    )
+    for inner in (category, two_rows):
+        assert [e.name for e in parser.parse_html_tables(layout.format(inner))] == [
+            "示例甲科技有限公司",
+            "示例乙有限公司",
+        ]
+    # 一格跨 300 列（标题行）：展开到 _MAX_COLUMNS 列为止，别的格照样展开（以前整份不展开，"地市"
+    # 下面那行错列）
+    wide = '<table><tr><td colspan="300">示例名单</td></tr>' + merged.format("承担单位")[7:]
+    assert [e.name for e in parser.parse_html_tables(wide)] == [
+        "示例甲科技有限公司",
+        "示例乙有限公司",
+    ]
     # 展开的行另算预算，整份文件的表合起来算：超了整份用没展开的行
     two = short.format("2", "甲", "乙") + short.format("2", "丙", "丁")
     assert [e.name for e in parser.parse_html_tables(two)] == [
@@ -2063,6 +2216,56 @@ def test_reread_check_page_does_not_hold_back_files_tried_last(session) -> None:
     assert (report.rereads, report.rereads_pending) == (1, 1)
     assert (report.attachments_fetched, report.attachments_deferred) == (1, 0)
     assert session.query(ListParse).filter_by(source_url=stuck).one().status == "ok"
+
+
+def test_reread_skips_sites_paused_by_normal_reads_after_a_check_page(session) -> None:
+    """重读时有网站回了验证页以后，平常读时这一轮回过"访问过于频繁"的网站照样不去重读：两种停合起来
+    看（合规审阅 12/08 第十二轮）。"""
+    throttled = "https://jxt.example.gov.cn/files/2026-t1.xlsx"
+    check_url = "https://kjt.example.gov.cn/files/2026-t2.xlsx"
+    later = "https://jxt.example.gov.cn/files/2026-t3.xlsx"
+    _direct_list(session, throttled, date(2026, 11, 4))
+    _direct_list(session, check_url, date(2026, 11, 3), "unsupported", LEGACY_PROTECTED)
+    _direct_list(session, later, date(2026, 11, 2), "unsupported", LEGACY_PROTECTED)
+    fake = FakeFetcher(
+        {
+            throttled: FetchResult(
+                throttled, "ok", final_url=throttled, text="访问过于频繁，请稍后再试"
+            ),
+            check_url: FetchResult(
+                check_url, "ok", final_url=check_url, text="<title>安全验证</title>请输入验证码"
+            ),
+            later: _ok(later, _PROJECTS),
+        }
+    )
+
+    report = parse_lists(session, fetcher=fake)
+    assert fake.calls == [throttled, check_url]
+    assert (report.rereads, report.rereads_pending) == (1, 1)
+
+
+def test_reread_check_page_after_a_redirect_pauses_both_sites(session) -> None:
+    """重读时跳转到别的网站才回验证页：开头网址的网站和跳转以后的网站，这一轮都不再重读（合规审阅
+    12/08 第十二轮）。"""
+    start = "https://jxt.example.gov.cn/files/2026-r1.xlsx"
+    landing = "https://kjt.example.gov.cn/files/2026-r1.xlsx"
+    on_start = "https://jxt.example.gov.cn/files/2026-r2.xlsx"
+    on_landing = "https://kjt.example.gov.cn/files/2026-r3.xlsx"
+    _direct_list(session, start, date(2026, 11, 4), "unsupported", LEGACY_PROTECTED)
+    _direct_list(session, on_start, date(2026, 11, 3), "unsupported", LEGACY_PROTECTED)
+    _direct_list(session, on_landing, date(2026, 11, 2), "unsupported", LEGACY_PROTECTED)
+    check = "<title>安全验证</title>请输入验证码"
+    fake = FakeFetcher(
+        {
+            start: FetchResult(start, "ok", final_url=landing, text=check),
+            on_start: _ok(on_start, _PROJECTS),
+            on_landing: _ok(on_landing, _PROJECTS),
+        }
+    )
+
+    report = parse_lists(session, fetcher=fake)
+    assert fake.calls == [start]
+    assert (report.rereads, report.rereads_pending) == (1, 2)
 
 
 def test_paused_site_is_not_reached_through_a_redirect() -> None:

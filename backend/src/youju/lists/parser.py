@@ -368,7 +368,8 @@ def _section_row(
     （"一、"）或家数（"共2家"），或者和这段字一样（合并成一格的，Word 里读出来每格都是这几个字）。
     这段字在当前名称列上的就是；不在的（xlsx、PDF 和展开了的网页表格，合并的格字只在第一格；名称
     列上写的是家数），下面几行在当前名称列上还有机构名称（_supported）才是，不然可能是只有一格表头
-    的新表。不是表头：原来的表头（信用代码、地区、序号列）照旧用，"读出过企业"也不变。"""
+    的新表。不是表头：原来的表头（信用代码、地区、序号列）照旧用，"读出过企业"也不变。cells 是
+    规范化以后的各格（normalize_name：去掉空格，"共 2 家""一 、"才认得出）。"""
     texts = {
         cell
         for cell in cells
@@ -433,6 +434,17 @@ def _restart_columns(
 def _name(cells: list[str], indices: tuple[int, int | None, int | None, int | None]) -> str:
     """第二遍：这一行名称列上的字（去掉前后空格），名称列超出这一行的是空的。"""
     return cells[indices[0]].strip() if indices[0] < len(cells) else ""
+
+
+def _header_second_row(
+    current: list[str], indices: tuple[int, int | None, int | None, int | None]
+) -> bool:
+    """第二遍：紧跟在当前表头下面的这一行（像表头）是两行的表头的第二行——名称列上空着（"项目负责人"
+    下面分"姓名""职称"），或是"名称""单位名称"这种表头字（"承担单位"跨两列，下面分"名称""地址"）；
+    是"姓名""所在单位"这种别的表才有的表头字的不算。current 是规范化以后的各格
+    （normalize_name）。"""
+    name = current[indices[0]] if indices[0] < len(current) else ""
+    return not name or (_header_word(name) and not _foreign_word(name))
 
 
 def _numbered(cells: list[str], column: int | None) -> bool:
@@ -564,8 +576,9 @@ def _rule_entries(
     （_second_header_index）。有第二遍名称列、又有一格就是"序号"的行是拿得准的表头，直接当新表头。
     没有第二遍名称列、带"序号"格的行是别的表的表头（个人名单、推荐汇总表等，第一张表也一样），
     后面先不读（stopped）；带"姓名""所在单位""专家姓名"这类格（_foreign_word）的也是，当前表头下
-    的数据行（_data_row，类别一列写着"主管部门"）和紧跟在当前表头下面、名称列上空着的行（两行的
-    表头，"项目负责人"下面分"姓名""职称"；网页表格合并的格先展开了，见 _expanded_rows）除外。
+    的数据行（_data_row，类别一列写着"主管部门"）和紧跟在当前表头下面的两行表头的第二行
+    （_header_second_row："项目负责人"下面分"姓名""职称"，"承担单位"下面分"名称""地址"；网页表格
+    合并的格先展开了，见 _expanded_rows）除外。
     别的像表头的行：
     - 和当前表头一模一样（分页、分批的表重复的表头）：照旧按它读；
     - 只有一格有字、前面空着（_fragment，上一页没完的一行）：不是表头。紧跟在让后面先不读的那行
@@ -574,12 +587,13 @@ def _rule_entries(
     - 先不读的时候：那张表序号列上是数字的是它的数据行；不是的、下面几行在它的名称列上有机构
       名称（_supported）的当新表头，接着读（两行的表头——紧跟在第一行下面的，没写的序号、信用代码、
       地区列用第一行的再看、再读，_inherit；个人名单后面接着的名单）；
-    - 正在读的时候：当前表头下的数据行（_data_row）和分节行（_section_row："一、参赛企业"，合并成
-      一格的也是）不当新表头；名称列和当前一样的当新表头（读的还是这一列）；下面几行在它的名称列
-      上有机构名称的当新表头；没有的不当表头——这张表里已经读出企业的照旧往下读（多半是类别一列
-      恰好写着第二遍词的数据行），还没读出的（新表的开头）原来的名称列上有字、或者原来的名称列上
-      是"配合单位""合作企业""项目名称"这种表头字（_header_word）的，分不清或就是另一张表，后面
-      先不读（读错列会把别的名称记成上榜）。
+    - 正在读的时候：当前表头下的数据行（_data_row）、分节行（_section_row："一、参赛企业"，合并成
+      一格的也是）和带"序号"的表头紧跟着的、名称列上空着的行（两行的表头的第二行，"联合体成员"
+      下面分"建设单位""运营单位"）不当新表头；名称列和当前一样的当新表头（读的还是这一列）；
+      下面几行在它的名称列上有机构名称的当新表头；没有的不当表头——这张表里已经读出企业的照旧
+      往下读（多半是类别一列恰好写着第二遍词的数据行），还没读出的（新表的开头）原来的名称列上
+      有字、或者原来的名称列上是"配合单位""合作企业""项目名称"这种表头字（_header_word）的，
+      分不清或就是另一张表，后面先不读（读错列会把别的名称记成上榜）。
     还没有表头时，像表头的行（只剩一格的除外）就当表头。机构名称在第二遍不收"国有企业"这类泛称
     （_org_name）。
     starts：几张表连在一起读时（PDF 各页的表）每张表第一行的行号，到了就重新算"读出过企业"：
@@ -615,7 +629,9 @@ def _rule_entries(
                     and not stopped
                     and not (indices is not None and _data_row(cells, indices))
                     and not (
-                        indices is not None and previous == header_row and not _name(cells, indices)
+                        indices is not None
+                        and previous == header_row
+                        and _header_second_row(current, indices)
                     )
                 ):
                     # 别的表的表头：后面先不读，不能接着用前面的表头读
@@ -645,7 +661,15 @@ def _rule_entries(
                     if _numbered(cells, stop_sequence) or not _supported(following, columns):
                         name_index = None
                 elif indices is not None:
-                    if _data_row(cells, indices) or _section_row(cells, indices, following):
+                    if (
+                        _data_row(cells, indices)
+                        or _section_row(current, indices, following)
+                        or (
+                            previous == header_row
+                            and _sequence_header(headers or [])
+                            and not _name(cells, indices)
+                        )
+                    ):
                         name_index = None
                     elif name_index != indices[0] and not _supported(
                         following, _columns(current, name_index)
@@ -740,36 +764,52 @@ def _expanded_tables(
 ) -> list[tuple[list[list[object]], frozenset[int]]]:
     """第二遍读网页用的表：合并的格展开了（_expanded_rows），和 xlsx、PDF 读出来的一样，各列才对得
     上表头——不展开时，表头跨两行的第二行、跨几行的"地市"格下面那几行整行往前挪，会把右边一列的
-    合作单位记成上榜。原来的读法照旧用没展开的行，原来读得出的一字不差。表里套着表的不展开（里面
-    那张表的行也算在外面这张表里），用原来读的；展开以后超了预算的（跨很多列的格）整份都用原来
-    读的。"""
+    合作单位记成上榜。原来的读法照旧用没展开的行，原来读得出的一字不差。展开以后整份文件的格数
+    超了预算的（很多行都补得很宽），整份都用原来读的。"""
     pairs = list(zip(tables, read, strict=True))
     budget = _TableBudget()
     try:
-        return [
-            (old if table.xpath(".//table") else budget.read(_expanded_rows(table)), starts)
-            for table, (old, starts) in pairs
-        ]
+        return [(budget.read(_expanded_rows(table)), starts) for table, (_, starts) in pairs]
     except ValueError:
         return read
 
 
 def _expanded_rows(table: html.HtmlElement) -> Iterator[list[str]]:
-    """网页表格的各行，合并的格展开：跨几列（colspan）的格右边补空格，跨几行（rowspan）的格在下面
-    几行的同一列补空格（rowspan="0" 和浏览器一样跨到最后）。"""
-    below: dict[int, int] = {}  # 列号 → 上面跨行的格还要往下占几行
+    """网页表格的各行（和 _main_entries 读的行一样多、先后一样），合并的格展开，和浏览器里看到的
+    一样：
+    - 跨几列（colspan）的格右边补空格，跨几行（rowspan）的格在下面几行的同一列补空格；跨行的格只跨
+      到这一组（thead、tbody、tfoot）的最后，rowspan="0" 跨到这一组的最后；
+    - 不显示的格（style 里写了 display:none，有的网页把合并掉的格这样留着）不占列；
+    - 表里套着表的（正文排在排版用的表里），各张表各自展开；
+    - 一行最多展开到 _MAX_COLUMNS 列，再往右的不要（跨很多列的格才撑得这么宽）。"""
+    # 每张表（套着的也算）：这一组（行的上一级）和"列号 → 上面跨行的格还要往下占几行"
+    spans: dict[html.HtmlElement, tuple[html.HtmlElement | None, dict[int, int]]] = {}
     for tr in table.xpath(".//tr"):
+        owner = next(tr.iterancestors("table"))
+        group, below = spans.get(owner, (None, {}))
+        if tr.getparent() is not group:
+            group, below = tr.getparent(), {}
+            spans[owner] = (group, below)
         row: list[str] = []
         for cell in tr.xpath("./th|./td"):
+            if _HIDDEN.search(cell.get("style") or ""):
+                continue
             _pad(row, below, len(row))
             down = _span(cell.get("rowspan")) or _MAX_ROWS
-            # 跨的列数封顶：再多一行也超过 _MAX_COLUMNS 格，读的时候（_TableBudget.read）就超了预算
-            for k in range(min(_span(cell.get("colspan")) or 1, _MAX_COLUMNS + 1)):
-                if down > 1:
-                    below[len(row)] = down - 1
+            for k in range(_span(cell.get("colspan")) or 1):
+                if len(row) >= _MAX_COLUMNS:
+                    break
+                # 跨到了上面跨行的格占着的列（乱写的表，两格叠在一起）：那一格这一行也算占过了，
+                # 这一列再往下占几行按两格里长的算
+                rest = max(down, below.pop(len(row), 0)) - 1
+                if rest:
+                    below[len(row)] = rest
                 row.append("" if k else cell.text_content())
         _pad(row, below, max(below, default=-1) + 1)
         yield row
+
+
+_HIDDEN = re.compile(r"display\s*:\s*none", re.IGNORECASE)
 
 
 def _pad(row: list[str], below: dict[int, int], end: int) -> None:
