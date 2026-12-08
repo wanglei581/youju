@@ -313,16 +313,25 @@ def test_mobile_copy_is_not_proof_whatever_the_old_body_node(
     assert not set(BODY) & set(lines)
 
 
-def test_image_only_site_text_box_still_counts(monkeypatch) -> None:
-    """规则框里只有图片（扫描的通知）也算一个框：嘉兴科技局 .cnt-1 下面另有一个够长的 div 时分不清
-    哪个是正文，照旧用原来的正文区，不把那个 div 当正文（agy 审阅 12/08 第三轮）。"""
+@pytest.mark.parametrize(
+    "media",
+    [
+        "<p><img src='/a.jpg'/></p>",
+        "<iframe src='/a.pdf'></iframe>",
+        "<embed src='/a.pdf' type='application/pdf'/>",
+    ],
+)
+def test_image_only_site_text_box_still_counts(media, monkeypatch) -> None:
+    """规则框里只有图片（扫描的通知）、只有内嵌的 PDF 也算一个框：嘉兴科技局 .cnt-1 下面另有一个
+    够长的 div 时分不清哪个是正文，照旧用原来的正文区，不把那个 div 当正文（agy 审阅 12/08 第三、
+    四轮）。"""
     host = "kjj.jiaxing.gov.cn"
     links = (
         "<div><p>相关链接：关于开展示例工作的补充说明、材料清单、报送方式和常见问题的解答</p></div>"
     )
     page = (
         _page(host)
-        .replace(_CONTENT, "<p><img src='/a.jpg'/></p>")
+        .replace(_CONTENT, media)
         .replace("<table><tr><td><a href", links + "<table><tr><td><a href")
     )
     url = f"https://{host}/art/2026/12/4/art_6.html"

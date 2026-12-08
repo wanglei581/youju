@@ -166,6 +166,11 @@ def test_second_pass_header_must_end_with_the_words() -> None:
     rows = [["序号", "项目名称", "参赛单位/团队"], ["1", "示例项目", "示例材料有限公司"]]
     assert _names(rows) == ["示例材料有限公司"]
     assert _names([["序号", "建设单位名单"], ["1", "示例研究院"]]) == ["示例研究院"]
+    # 只有一格（或合并成一格）的"……单位名单"是表格的标题，下面的列不一定是这些单位（agy 第四轮）
+    titled = [["2026年建设单位名单"], ["所在单位", "姓名"], ["示例大学", "示例人员"]]
+    assert _names(titled) == []
+    merged = [["2026年建设单位名单"] * 2, ["所在单位", "姓名"], ["示例大学", "示例人员"]]
+    assert _names(merged) == []
     assert _names([["序号", "申报主体类别/组别", "申报主体"], ["1", "企业", "示例研究院"]]) == [
         "示例研究院"
     ]
@@ -192,6 +197,8 @@ def test_second_pass_new_table_header(monkeypatch) -> None:
         [["序号", "项目名称", "承担单位"], ["1", "示例攻关项目", "示例甲科技有限公司"]],
         [["类别", "依托单位", "推荐单位"], ["平台", "示例乙研究院", "示例市某某局"]],
         [["基地", "示例丙材料有限公司", "示例市某某局"]],
+        # 新的一页先是标题行、再是表头（agy 第四轮）
+        [["示例平台名单（第二批）"], ["申报主体", "所在地"], ["示例丁研究院", "示例市"]],
     ]
     monkeypatch.setattr(
         parser, "_read_pdf", lambda data: {"pages": 2, "tables": tables, "has_text": True}
@@ -200,6 +207,7 @@ def test_second_pass_new_table_header(monkeypatch) -> None:
         "示例甲科技有限公司",
         "示例乙研究院",
         "示例丙材料有限公司",
+        "示例丁研究院",
     ]
     sub_tables = [
         ["序号", "项目名称", "承担单位"],
@@ -208,6 +216,37 @@ def test_second_pass_new_table_header(monkeypatch) -> None:
         ["1", "示例乙研究院", "示例市某某局"],
     ]
     assert _names(sub_tables) == ["示例甲科技有限公司", "示例乙研究院"]
+    # 新表头在原来的名称列上恰好是"保险机构""参赛企业"这种过得了机构名称规则的表头字：照样是
+    # 新表头，不当数据行（agy 第四轮）
+    insurers = [
+        ["序号", "项目", "承担单位"],
+        ["1", "示例项目", "示例甲研究院"],
+        ["序号", "依托单位", "保险机构"],
+        ["1", "示例乙研究院", "示例财产保险有限公司"],
+    ]
+    assert _names(insurers) == ["示例甲研究院", "示例乙研究院"]
+    with_code = [
+        ["项目", "参赛企业"],
+        ["示例项目", "示例甲科技有限公司"],
+        ["序号", "参赛企业", "统一社会信用代码", "所在地"],
+        ["1", "示例乙经营部", "91330ABCDEFGHJKLMD", "示例市"],
+    ]
+    found = parse_table_rows(with_code)
+    assert [(e.name, e.credit_code, e.region) for e in found] == [
+        ("示例甲科技有限公司", None, None),
+        ("示例乙经营部", "91330ABCDEFGHJKLMD", "示例市"),
+    ]
+    # 同一张表里像表头、不带"序号"的行：分不清是另起的表头还是数据行，原来的名称列上有字的，
+    # 这张表后面先不读（读错列会把平台名记成上榜），到下一个带"序号"的表头为止（独立审阅 12/08）
+    sections = [
+        ["项目名称", "承担单位"],
+        ["示例项目", "示例甲科技有限公司"],
+        ["承担单位", "平台名称"],
+        ["示例乙研究院", "示例产业创新中心"],
+        ["序号", "承担单位"],
+        ["1", "示例丙材料有限公司"],
+    ]
+    assert _names(sections) == ["示例甲科技有限公司", "示例丙材料有限公司"]
 
 
 def _wide_xlsx(rows: list[list[object]], width: int = 16_000, blank_rows: int = 0) -> bytes:
@@ -556,6 +595,19 @@ def test_rereads_are_newest_first_and_limited(session, monkeypatch) -> None:
     assert (report.rereads, report.rereads_pending) == (1, 0)
 
 
+def test_reread_order_survives_missing_publish_date(session) -> None:
+    """发布日期是空的（平常选不进来）也不让整轮重读出错，排在最后（agy 审阅 12/08 第四轮）。"""
+    dated = "https://kjt.example.gov.cn/files/2026-dated.xlsx"
+    undated = "https://kjt.example.gov.cn/files/2026-undated.xlsx"
+    first = _direct_list(session, undated, None, "empty", LEGACY_NO_TABLE)
+    second = _direct_list(session, dated, date(2026, 11, 2), "empty", LEGACY_NO_TABLE)
+    info = list_service.classify_title(first.title, None)
+    fake = FakeFetcher({dated: _ok(dated, _PROJECTS), undated: _ok(undated, _PROJECTS)})
+    rereads = [(first, info, undated, "xlsx", "detail"), (second, info, dated, "xlsx", "detail")]
+    result = list_service._reread(session, rereads, fake, None, list_service._AIStats())
+    assert (result, fake.calls) == ((2, 0), [dated, undated])
+
+
 def test_over_budget_xlsx_is_reread(session) -> None:
     url = "https://kjt.example.gov.cn/files/2026-wps.xlsx"
     document = _direct_list(session, url, date(2026, 11, 2), "unsupported", parser.OVER_BUDGET)
@@ -695,7 +747,9 @@ def test_throttled_reread_keeps_entries_already_read(session) -> None:
     document = _direct_list(session, url, date(2026, 11, 2))
     parse_lists(session, fetcher=FakeFetcher({url: _ok(url, _PROJECTS)}))
     info = list_service.classify_title(document.title, None)
-    list_service._save(session, document, url, "detail", info, None, THROTTLED_REASON, reread=True)
+    list_service._save(
+        session, document, url, "detail", info, None, THROTTLED_REASON, reread=True, transient=True
+    )
     record = session.query(ListParse).filter_by(document_id=document.id).one()
     assert (record.status, record.entry_count) == ("ok", 1)
     assert [e.name for e in session.query(ListEntry)] == ["示例智能科技有限公司"]

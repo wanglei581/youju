@@ -69,12 +69,15 @@ _NAME_HEADERS_MORE_EXACT = ("银行名称", "保险机构")
 # 第二遍认作表头的格，去掉括号里的说明以后最多这么多字：数据格里也常有第二遍的词（"……项目建设
 # 单位为……"），表头格都很短
 _SECOND_HEADER_CHARS = 15
-# 第二遍认作名称列的表头格要以这些结尾：第二遍的词，或词后面加"名称""全称""名单"（"承担单位名称"
-# "建设单位名单"）；用"/"写了几种的（"参赛企业/团队名称""参赛单位/团队"）有一段这样结尾就算。
-# 只认结尾："申报主体类别""参赛企业组别"是类别列，常排在名称列前面
+# 第二遍认作名称列的表头格要以这些结尾：第二遍的词，或词后面加"名称""全称"（"承担单位名称"）；
+# 用"/"写了几种的（"参赛企业/团队名称""参赛单位/团队"）有一段这样结尾就算。只认结尾："申报主体
+# 类别""参赛企业组别"是类别列，常排在名称列前面
 _SECOND_ENDINGS = tuple(
-    f"{term}{tail}" for term in _NAME_HEADERS_MORE for tail in ("", "名称", "全称", "名单")
+    f"{term}{tail}" for term in _NAME_HEADERS_MORE for tail in ("", "名称", "全称")
 )
+# 词后面加"名单"的（"建设单位名单"）也算，但这一行要有两种以上的字：只有一格（或合并成一格）的
+# "2026年建设单位名单"是表格的标题，下面的列不一定是这些单位
+_SECOND_LIST_ENDINGS = tuple(f"{term}名单" for term in _NAME_HEADERS_MORE)
 # 表头格末尾的标记（必填的"*"、冒号等），比对结尾时去掉
 _HEADER_MARKS = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9]+$")
 _CODE_HEADERS = ("统一社会信用代码", "统一信用代码", "社会信用代码")
@@ -265,18 +268,19 @@ def _second_pass(budget: _TableBudget) -> list[ParsedEntry]:
 def _second_header_index(headers: list[str]) -> int | None:
     """第二遍的名称列表头：第一个这样的格——去掉括号里的说明以后不超过 _SECOND_HEADER_CHARS 字
     （数据格里也常有第二遍的词，"……项目建设单位为……"这种长句不算），按"/"分开的某一段去掉末尾的
-    标记以后以 _SECOND_ENDINGS 结尾（"申报主体类别"这种类别列不算），或整格等于
-    _NAME_HEADERS_MORE_EXACT；不带人员字样（"依托单位联系人"）。"""
+    标记以后以 _SECOND_ENDINGS 结尾（"申报主体类别"这种类别列不算；以 _SECOND_LIST_ENDINGS 结尾
+    的要这一行有两种以上的字），或整格等于 _NAME_HEADERS_MORE_EXACT；不带人员字样（"依托单位
+    联系人"）。"""
+    endings = (
+        _SECOND_ENDINGS + _SECOND_LIST_ENDINGS if len(set(headers) - {""}) > 1 else _SECOND_ENDINGS
+    )
     for i, header in enumerate(headers):
         bare = _HEADER_NOTE.sub("", header)
         if (
             len(_HEADER_MARKS.sub("", bare)) <= _SECOND_HEADER_CHARS
             and (
                 header in _NAME_HEADERS_MORE_EXACT
-                or any(
-                    _HEADER_MARKS.sub("", part).endswith(_SECOND_ENDINGS)
-                    for part in bare.split("/")
-                )
+                or any(_HEADER_MARKS.sub("", part).endswith(endings) for part in bare.split("/"))
             )
             and not any(term in header for term in _PERSON_HEADERS)
         ):
@@ -286,12 +290,14 @@ def _second_header_index(headers: list[str]) -> int | None:
 
 def _data_row(cells: list[str], indices: tuple[int, int | None, int | None, int | None]) -> bool:
     """第二遍：已经认了表头时，这一行是数据行（不当新表头）——名称列上是机构名称（有信用代码的
-    按代码算，和抽名称时一样），或者序号列上是数字。"""
+    按代码算，和抽名称时一样；本身像第二遍表头的"参赛企业""保险机构"不算，那是新表头），或者
+    序号列上是数字。"""
     name_i, code_i, _, sequence_i = indices
     code = (
         normalize_credit_code(cells[code_i]) if code_i is not None and code_i < len(cells) else None
     )
-    if name_i < len(cells) and valid_org_name(cells[name_i].strip(), code):
+    name = cells[name_i].strip() if name_i < len(cells) else ""
+    if valid_org_name(name, code) and _second_header_index([normalize_name(name)]) is None:
         return True
     return (
         sequence_i is not None
@@ -338,32 +344,35 @@ def _rule_entries(
 ) -> list[ParsedEntry]:
     """second：第二遍（_second_pass），认表头比原来的严，因为数据格里也常有第二遍的词（类别一列
     写"保险机构"，项目名里带"建设单位"）：表头格要短、以第二遍的词结尾（_second_header_index）；
-    已经认了表头时，数据行（_data_row）不当新表头；在这个表头下读出企业以后，只有带"序号"格的行
-    （同一张表里另起的小表）、或者一张表的第一行（starts：PDF 各页的表连在一起读，后面一张表换了
-    表头）才当新表头，没有表头的续页接着用前面的表头。抽出来的名称本身像第二遍的表头（"参赛企业"
-    "保险机构"，多页表格每页重复的表头）的不要。"""
+    已经认了表头时，数据行（_data_row）不当新表头；在这个表头下、这张表里读出企业以后，只有带
+    "序号"格的行（同一张表里另起的小表）才当新表头；像表头又不带"序号"的行分不清是另起的表头
+    还是数据行，原来的名称列上有字的（不是机构名称），这张表后面先不读（读错列会把别的名称记成
+    上榜），到下一个拿得准的表头为止，名称空着的照旧当数据行。starts：几张表连在一起读时（PDF
+    各页的表）每张表第一行的行号，到了就重新算"读出过企业"：后面一张表换了表头（前面可能还有
+    空行、标题行）时按新表头读，没有表头的续页接着用前面的表头。抽出来的名称本身像第二遍的表头
+    （"参赛企业""保险机构"，多页表格每页重复的表头）的不要。"""
     output: list[ParsedEntry] = []
     headers: list[str] | None = None
     indices: tuple[int, int | None, int | None, int | None] | None = None
-    found = False  # 第二遍：当前表头下读出过企业
+    found = False  # 第二遍：当前表头下、这张表里读出过企业
+    stopped = False  # 第二遍：后面先不读，到下一个拿得准的表头为止
     for number, row in enumerate(rows):
+        if number in starts:
+            found = False
         cells = [_cell(value) for value in row]
         current = [normalize_name(value) for value in cells]
         if not second:
             name_index = _header_index(current, _NAME_HEADERS, _NAME_HEADERS_EXACT)
         else:
             name_index = _second_header_index(current)
-            if (
-                name_index is not None
-                and indices is not None
-                and (
-                    _data_row(cells, indices)
-                    or (
-                        found and number not in starts and _header_index(current, ("序号",)) is None
+            if name_index is not None and indices is not None:
+                if _data_row(cells, indices):
+                    name_index = None
+                elif found and _header_index(current, ("序号",)) is None:
+                    stopped = stopped or (
+                        indices[0] < len(cells) and bool(cells[indices[0]].strip())
                     )
-                )
-            ):
-                name_index = None
+                    name_index = None
         if name_index is not None:
             headers = current
             indices = (
@@ -372,9 +381,9 @@ def _rule_entries(
                 _header_index(headers, _REGION_HEADERS),
                 _header_index(headers, ("序号",)),
             )
-            found = False
+            found = stopped = False
             continue
-        if indices is None or headers is None:
+        if indices is None or headers is None or stopped:
             continue
         name_i, code_i, region_i, sequence_i = indices
         if name_i >= len(cells):

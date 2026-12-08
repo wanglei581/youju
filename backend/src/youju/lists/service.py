@@ -810,7 +810,8 @@ def _reread(
             continue
         seen.add((doc.id, url))
         wanted.append(item)
-    wanted.sort(key=lambda item: (item[0].publish_date, item[0].id), reverse=True)
+    # 只选了发布日期在范围里的文件，日期不会是空的；万一是空的排在最后，不让整轮出错
+    wanted.sort(key=lambda item: (item[0].publish_date or date.min, item[0].id), reverse=True)
     done = skipped = 0
     for index, (doc, info, url, extension, kind) in enumerate(wanted):
         if done == REREAD_LIMIT:

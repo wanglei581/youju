@@ -443,6 +443,8 @@ _SITE_TEXT_COPIES = {
     "zshbj.zhoushan.gov.cn": '//*[@id="mobile"]',
     "zjamr.zj.gov.cn": _class_xpath("nr_yd"),
 }
+# 正文框里没有字、只有这些的（扫描图、内嵌的 PDF 等）也算一个框（_text_node 数框时用）
+_MEDIA = ".//img|.//iframe|.//embed|.//object|.//video"
 # 防护页：标题和正文前 500 字里有这些字的，整页当成验证码、限流或要开脚本的挡页，不取（D-013）
 _PROTECTION = re.compile(
     r"验证码|人机验证|安全验证|访问过于频繁|异常访问|请开启.{0,12}JavaScript", re.I
@@ -2440,15 +2442,13 @@ def _text_node(
     dialogs: frozenset = frozenset(),
 ) -> tuple[etree._Element | None, frozenset]:
     """取正文用的正文区和区里跳过的块。_SITE_TEXT_SELECTORS 的网站先用那里写的框；框找不到、
-    有字或有图片的框不止一个（分不清哪个是正文：只有一张扫描图的正文框也算一个）、唯一的框不到
-    20 字，或者框里取出来的算不上正文（只有一张图片这类）时，照旧用原来的正文区 main_node
-    （_body_node 选的，和加这些规则以前完全一样）。parse_detail 和 outside_body_lines 都用这里，
-    refetch-bodies 核对去掉的行时和取正文是同一个区。"""
+    有字或有图片、内嵌文件（_MEDIA）的框不止一个（分不清哪个是正文；只有一张扫描图、一个内嵌
+    PDF 的正文框也算一个）、唯一的框不到 20 字，或者框里取出来的算不上正文（只有一张图片这类）
+    时，照旧用原来的正文区 main_node（_body_node 选的，和加这些规则以前完全一样）。parse_detail
+    和 outside_body_lines 都用这里，refetch-bodies 核对去掉的行时和取正文是同一个区。"""
     selector = _SITE_TEXT_SELECTORS.get(host)
     boxes = (
-        [n for n in root.xpath(selector) if _plain_lines(n) or n.xpath(".//img")]
-        if selector
-        else []
+        [n for n in root.xpath(selector) if _plain_lines(n) or n.xpath(_MEDIA)] if selector else []
     )
     if len(boxes) == 1 and len(" ".join(_plain_lines(boxes[0]))) >= 20:
         node = boxes[0]
