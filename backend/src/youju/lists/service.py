@@ -14,7 +14,7 @@ from youju import pdf_sandbox
 from youju.classify import effective_kind, list_status
 from youju.config import get_settings
 from youju.crawler.detail_service import REFETCH_FAILURE_PREFIX, _government_url, fetch_details
-from youju.crawler.fetcher import MAX_RESPONSE_BYTES, PoliteFetcher
+from youju.crawler.fetcher import MAX_RESPONSE_BYTES, FetchResult, PoliteFetcher
 from youju.lists.parser import (
     MAX_PDF_PAGES,
     OVER_BUDGET,
@@ -56,17 +56,20 @@ LEGACY_REREAD_EXTENSIONS = WORD97_EXTENSIONS | {"et"}
 # 读的（那时还没有 AI 认列、parser._NAME_HEADERS_MORE 这些表头），"empty" 又是永久状态、不会再读，
 # 所以原因恰好是旧原话的按现在的规则重读一次（_rereadable，和上面一样不看时间）。去掉空白格以前
 # 因为超预算没读的 .xlsx（原因恰好是 parser.OVER_BUDGET）也重读一次。重读每轮最多 REREAD_LIMIT 份、
-# 新发的先读；重读的结果和平常一样写，没读成（抓不到、仍读不出）的原状态和条目照旧、原因后面加
-# "；重读失败：……"（见 _save），不再是原话，所以只重读一次
+# 新发的先读；重读的结果和平常一样写，仍读不出、解析出错的原状态和条目照旧、原因后面加
+# "；重读失败：……"（见 _save），不再是原话，所以只重读一次；抓取失败（网站临时出错、被限流）按
+# 平常的抓取失败记，6 小时后再试
 LEGACY_NO_TABLE = "未识别到企业或机构名称表格"
 NO_TABLE = "没有识别到企业或机构名称表格"
 REREAD_LIMIT = 100
 PERMANENT = {"ok", "empty", "unsupported"}
 _PROTECTED = re.compile(r"验证码|人机验证|安全验证|访问过于频繁|异常访问")
 # 网站嫌下载太快、回一句"访问过于频繁，请稍后再试"（12/08 浙江多个网站的附件下载都会这样回，整个
-# 回复只有几十个字节）：是暂时的，按抓取失败记、过 6 小时再试。以前和验证码页一样记"暂不支持防护页
-# 或验证码"、不再重试，这样记下的重读一次（_rereadable）。只认很短的回复（_THROTTLE_MAX_CHARS 字
-# 以内），而且整个回复里没有验证码这类字（_NOT_THROTTLE）；长网页里带这几个字的和以前一样按防护页记
+# 回复只有几十个字节）：是暂时的，按抓取失败记、过 6 小时再试，这一轮也不再向这个网站下载（见
+# _fetch）。以前和验证码页一样记"暂不支持防护页或验证码"、不再重试，这样记下的重读一次
+# （_rereadable）。只认很短的回复（_THROTTLE_MAX_CHARS 字以内），而且整个回复里没有验证码这类字
+# （_NOT_THROTTLE）；长网页里带这几个字的和以前一样按防护页记。很短的回复找这些字（限流、验证码）
+# 时整段都看，长的和以前一样只看前 1000 字
 _THROTTLED = re.compile(r"访问过于频繁")
 _NOT_THROTTLE = re.compile(r"验证码|人机验证|安全验证|异常访问")
 _THROTTLE_MAX_CHARS = 2000
@@ -74,7 +77,7 @@ THROTTLED_REASON = "抓取失败：访问过于频繁"
 # 防护页、验证码页：以前（main）记的是 LEGACY_PROTECTED，现在记 PROTECTED，换个说法免得新记下的被
 # 当成以前的记录再重读（和 LEGACY_NO_TABLE / NO_TABLE 一样）
 LEGACY_PROTECTED = "暂不支持防护页或验证码"
-PROTECTED = "暂不支持验证码或防护页"
+PROTECTED = "暂不支持网站的验证或限流页面"
 
 log = logging.getLogger(__name__)
 
@@ -201,6 +204,28 @@ def _extension(url: str) -> str:
     return name.rsplit(".", 1)[-1].lower() if "." in name else ""
 
 
+_PAUSED = "这一轮被访问过于频繁挡回，停取"
+
+
+def _host(url: str) -> str:
+    return (urlsplit(url).hostname or "").lower()
+
+
+def _fetch(fetcher: PoliteFetcher, url: str, paused: set[str] | None) -> FetchResult:
+    """取一个文件。paused：这一轮回过"访问过于频繁"的网站，不再去——跳转的每一跳也看
+    （PoliteFetcher.fetch 的 hop_allowed），不发请求，返回 site_paused。"""
+    if paused is None:
+        return fetcher.fetch(url)
+    if isinstance(fetcher, PoliteFetcher):
+        return fetcher.fetch(
+            url, hop_allowed=lambda target, record=True: _host(target) not in paused
+        )
+    # 测试用的假取页器不跟跳转
+    if _host(url) in paused:
+        return FetchResult(url, "site_paused", final_url=url, error=_PAUSED)
+    return fetcher.fetch(url)
+
+
 def _save(
     session: Session,
     doc: Document,
@@ -218,12 +243,13 @@ def _save(
     record = session.scalar(
         select(ListParse).where(ListParse.document_id == doc.id, ListParse.source_url == url)
     )
-    # 按现在的规则重读时又被"访问过于频繁"挡回来的：是暂时的，往下按平常的抓取失败记（failed，
-    # 6 小时后再试，不再占重读的名额）。只对没有名单的记录（读出空、暂不支持的）这样做，不会清掉
-    # 已读到的企业
-    throttled_reread = (
+    # 按现在的规则重读时抓取失败（网站临时出错、被"访问过于频繁"挡回来等）：是暂时的，往下按
+    # 平常的抓取失败记（failed，6 小时后再试，不再占重读的名额；打不开的链接和平常一样每 6 小时
+    # 试一次）。只对没有名单的记录（读出空、暂不支持的）这样做，不会清掉已读到的企业
+    fetch_failed_reread = (
         reread
-        and failure == THROTTLED_REASON
+        and failure is not None
+        and failure.startswith("抓取失败")
         and record is not None
         and record.status in ("empty", "unsupported")
     )
@@ -231,14 +257,14 @@ def _save(
         failure
         and record is not None
         and (reread or _cut_below_limit(record))
-        and not throttled_reread
+        and not fetch_failed_reread
     ):
         # 重读以前被截断的名单没成功：原来的条目和状态照旧。不能因为一次失败清掉已读到的企业，
         # 也不能把 ok/empty/扫描件这些永久状态变成每 6 小时重试的 failed。
         # 抓取失败（网站临时出错）留着原话，6 小时后再试；解析出错、仍是扫描件等确定的结果
         # 在原因后面记上，不再重读（Codex 审阅 #274）。
-        # 按现在的规则重读（reread）没读成的：原来就是永久状态，抓取失败也记上、不再重读，免得
-        # 打不开的链接每轮都占着重读的名额
+        # 按现在的规则重读（reread）仍没读成的（解析出错、仍读不出、非政府网站、文件太大等确定的
+        # 结果）：原来就是永久状态，记上、不再重读
         if reread or not failure.startswith("抓取失败"):
             record.failure_reason = f"{record.failure_reason}；重读失败：{failure}"
         record.attempted_at = datetime.now(UTC)
@@ -288,17 +314,22 @@ def _parse_source(
     fetcher: PoliteFetcher,
     pick: NameColumnPicker | None = None,
     reread: bool = False,
-) -> None:
+    paused: set[str] | None = None,
+) -> bool:
+    """读一个来源、写解析记录。paused：这一轮停取的网站（见 _fetch），回"访问过于频繁"的网站记进去。
+    要去的网站已停的不写库、返回 False（下一轮照常再读），别的返回 True。"""
     if _url_too_long(url):
-        return
+        return True
     if extension not in SUPPORTED and extension != "html":
         reason = "暂不支持旧版或专有格式"
         _save(session, doc, url, kind, classification, None, reason, reread=reread)
-        return
+        return True
     if not _government_url(url):
         _save(session, doc, url, kind, classification, None, "非政府网站", reread=reread)
-        return
-    response = fetcher.fetch(url)
+        return True
+    response = _fetch(fetcher, url, paused)
+    if response.status == "site_paused":
+        return False
     if response.status != "ok":
         reason = (
             "文件超过20MB"
@@ -308,21 +339,23 @@ def _parse_source(
             else f"抓取失败：{response.status}"
         )
         _save(session, doc, url, kind, classification, None, reason, reread=reread)
-        return
+        return True
     if not _government_url(response.final_url or url):
         _save(session, doc, url, kind, classification, None, "非政府网站重定向", reread=reread)
-        return
+        return True
     if len(response.content) > MAX_RESPONSE_BYTES:
         _save(session, doc, url, kind, classification, None, "文件超过20MB", reread=reread)
-        return
-    head = response.text[:1000]
-    if (
-        len(response.text) <= _THROTTLE_MAX_CHARS
-        and _THROTTLED.search(head)
-        and not _NOT_THROTTLE.search(response.text)
-    ):
+        return True
+    short = len(response.text) <= _THROTTLE_MAX_CHARS
+    head = response.text if short else response.text[:1000]
+    if short and _THROTTLED.search(head) and not _NOT_THROTTLE.search(head):
+        if paused is not None:
+            hosts = {_host(url), _host(response.final_url or url)} - paused
+            if hosts:
+                paused.update(hosts)
+                log.warning("名单：%s 回了访问过于频繁，这一轮不再下载", "、".join(sorted(hosts)))
         _save(session, doc, url, kind, classification, None, THROTTLED_REASON, reread=reread)
-        return
+        return True
     try:
         partial_reason = None
         if _PROTECTED.search(head):
@@ -355,6 +388,7 @@ def _parse_source(
             partial_reason=partial_reason,
             reread=reread,
         )
+    return True
 
 
 def _details_to_rescan(session: Session, selected_ids: list[int]) -> list[int]:
@@ -591,6 +625,8 @@ def parse_lists(
             )
         attachments_fetched = 0
         attachments_deferred = 0
+        # 这一轮回过"访问过于频繁"的网站，不再向它下载（_fetch）；没读的留到下一轮，算在留下的数里
+        paused: set[str] = set()
         # 按现在的规则重读一次的（_rereadable）：(文件, 名单分类, 网址, 扩展名, 来源类型)，
         # 这一轮平常的读完以后再读
         rereads: list[tuple[Document, ListClassification, str, str, str]] = []
@@ -615,18 +651,20 @@ def parse_lists(
                 if _should_attempt(record, direct_extension):
                     if attachments_fetched >= attachment_limit:
                         attachments_deferred += 1
-                    else:
+                    elif _parse_source(
+                        session,
+                        doc,
+                        doc.url,
+                        direct_extension,
+                        "detail",
+                        info,
+                        fetcher,
+                        _ai_picker(ai_client, doc.title, ai_stats),
+                        paused=paused,
+                    ):
                         attachments_fetched += 1
-                        _parse_source(
-                            session,
-                            doc,
-                            doc.url,
-                            direct_extension,
-                            "detail",
-                            info,
-                            fetcher,
-                            _ai_picker(ai_client, doc.title, ai_stats),
-                        )
+                    else:
+                        attachments_deferred += 1
                 elif _rereadable(record, direct_extension):
                     rereads.append((doc, info, doc.url, direct_extension, "detail"))
                 continue
@@ -657,6 +695,7 @@ def parse_lists(
                     info,
                     fetcher,
                     _ai_picker(ai_client, doc.title, ai_stats),
+                    paused=paused,
                 )
             elif _rereadable(record, "html"):
                 rereads.append((doc, info, source_url, "html", "detail"))
@@ -678,9 +717,7 @@ def parse_lists(
                 if downloadable and attachments_fetched >= attachment_limit:
                     attachments_deferred += 1
                     continue
-                if downloadable:
-                    attachments_fetched += 1
-                _parse_source(
+                if not _parse_source(
                     session,
                     doc,
                     attachment.url,
@@ -689,8 +726,14 @@ def parse_lists(
                     info,
                     fetcher,
                     _ai_picker(ai_client, doc.title, ai_stats),
-                )
-        reread_count, reread_pending = _reread(session, rereads, fetcher, ai_client, ai_stats)
+                    paused=paused,
+                ):
+                    attachments_deferred += 1
+                elif downloadable:
+                    attachments_fetched += 1
+        reread_count, reread_pending = _reread(
+            session, rereads, fetcher, ai_client, ai_stats, paused
+        )
     finally:
         if owned:
             fetcher.close()
@@ -711,10 +754,12 @@ def _reread(
     fetcher: PoliteFetcher,
     ai_client,
     ai_stats: _AIStats,
+    paused: set[str] | None = None,
 ) -> tuple[int, int]:
     """按现在的规则重读一次（见 LEGACY_NO_TABLE）：新发的先读，每轮最多 REREAD_LIMIT 份；返回
     (读了几份, 留到下一轮几份)。详情页本身（来源类型 detail、不是直接链到文件的）在这份文件已经有
-    企业名时不重读：企业名在附件里，详情页上的表格多半是排版用的。"""
+    企业名时不重读：企业名在附件里，详情页上的表格多半是排版用的。这一轮停取的网站（paused）上的
+    不读、不占名额，留到下一轮。"""
     with_entries = set(
         session.scalars(
             select(ListEntry.document_id)
@@ -733,17 +778,17 @@ def _reread(
         seen.add((doc.id, url))
         wanted.append(item)
     wanted.sort(key=lambda item: (item[0].publish_date, item[0].id), reverse=True)
-    done = 0
+    done = skipped = 0
     for index, (doc, info, url, extension, kind) in enumerate(wanted):
         if done == REREAD_LIMIT:
-            return done, len(wanted) - index
+            return done, skipped + len(wanted) - index
         # 读之前再看一眼记录：这一轮里已经变了的（不再是要重读的那几种）就不读
         record = session.scalar(
             select(ListParse).where(ListParse.document_id == doc.id, ListParse.source_url == url)
         )
         if not _rereadable(record, extension):
             continue
-        _parse_source(
+        if _parse_source(
             session,
             doc,
             url,
@@ -753,6 +798,9 @@ def _reread(
             fetcher,
             _ai_picker(ai_client, doc.title, ai_stats),
             reread=True,
-        )
-        done += 1
-    return done, 0
+            paused=paused,
+        ):
+            done += 1
+        else:
+            skipped += 1
+    return done, skipped

@@ -10,7 +10,7 @@ import pytest
 from openpyxl import Workbook
 from openpyxl.styles import Font
 
-from youju.crawler.fetcher import FetchResult
+from youju.crawler.fetcher import FetchResult, PoliteFetcher
 from youju.lists import parser
 from youju.lists import service as list_service
 from youju.lists.parser import parse_attachment, parse_attachment_result, parse_table_rows
@@ -25,7 +25,14 @@ from youju.lists.service import (
     _should_attempt,
     parse_lists,
 )
-from youju.models import Document, ListEntry, ListParse, Source
+from youju.models import (
+    Document,
+    DocumentAttachment,
+    DocumentDetail,
+    ListEntry,
+    ListParse,
+    Source,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures" / "lists"
 
@@ -52,6 +59,88 @@ def test_second_pass_headers_only_when_main_headers_find_nothing() -> None:
     assert _names([["序号", "银行名称"], ["1", "示例农村商业银行"]]) == ["示例农村商业银行"]
     # 名称照样要过机构名称规则
     assert _names([["承担单位"], ["张三"], ["示例市某某局"]]) == []
+
+
+def _sheets(*tables: list[list[object]]) -> bytes:
+    workbook = Workbook()
+    workbook.remove(workbook.active)
+    for index, rows in enumerate(tables):
+        sheet = workbook.create_sheet(f"表{index + 1}")
+        for row in rows:
+            sheet.append(row)
+    output = BytesIO()
+    workbook.save(output)
+    return output.getvalue()
+
+
+def test_second_pass_only_when_the_whole_file_finds_nothing() -> None:
+    """第二遍按整份文件算：原来的读法读出了一家（哪怕只在其中一张表里），别的表就不再按第二遍的
+    表头找，原来读得出的文件结果不变（独立审阅 12/08：专家名单里的机构、另一类名单的申请单位
+    不能记成上榜）。整份一条也没读出时，每张表都按第二遍找。"""
+    main_sheet = [["企业名称"], ["示例甲科技有限公司"]]
+    other_sheet = [["项目名称", "申请单位"], ["示例项目", "示例乙材料有限公司"]]
+    assert [e.name for e in parse_attachment(_sheets(main_sheet, other_sheet), "xlsx")] == [
+        "示例甲科技有限公司"
+    ]
+    nothing = [["备注"], ["示例说明"]]
+    assert [e.name for e in parse_attachment(_sheets(nothing, other_sheet), "xlsx")] == [
+        "示例乙材料有限公司"
+    ]
+    two_tables = (
+        "<table><tr><td>企业名称</td></tr><tr><td>示例甲科技有限公司</td></tr></table>"
+        "<table><tr><td>申请单位</td></tr><tr><td>示例乙材料有限公司</td></tr></table>"
+    )
+    assert [e.name for e in parser.parse_html_tables(two_tables)] == ["示例甲科技有限公司"]
+    # 配了 AI 时 AI 认出的也算原来的读法：读出了就不用第二遍
+    picked = [
+        ["单位", "承担单位"],
+        ["示例丙科技有限公司", "示例丁科技有限公司"],
+        ["示例戊科技有限公司", "示例己科技有限公司"],
+    ]
+    assert [e.name for e in parse_table_rows(picked, lambda headers, rows: 0)] == [
+        "示例丙科技有限公司",
+        "示例戊科技有限公司",
+    ]
+    assert _names(picked) == ["示例丁科技有限公司", "示例己科技有限公司"]
+
+
+def test_second_pass_headers_are_stricter() -> None:
+    """第二遍的词也常出现在数据格里（agy 审阅 12/08），认表头比原来的严。"""
+    # 类别一列写着"保险机构"：第一行数据在原来的名称列上是机构名称，不当新表头；读出第一家以后
+    # 表头定下来，名称空着的行也不当新表头
+    categories = [
+        ["序号", "承担单位", "类别"],
+        ["1", "示例研究院", "保险机构"],
+        ["2", "示例大学", "高校"],
+        ["3", "示例材料有限公司", "保险机构"],
+        ["4", "", "保险机构"],
+        ["5", "示例电子有限公司", "企业"],
+    ]
+    assert _names(categories) == ["示例研究院", "示例大学", "示例材料有限公司", "示例电子有限公司"]
+    # 名称是空的数据行，备注里带"建设单位"的长句：不算表头
+    note = [
+        ["序号", "承担单位", "备注"],
+        ["1", "", "该项目由示例公司牵头，建设单位另行确定"],
+        ["2", "示例科技有限公司", ""],
+    ]
+    assert _names(note) == ["示例科技有限公司"]
+    # 多页表格每页重复的表头不记成企业（"参赛企业"本身过得了机构名称规则）
+    pages = [
+        ["序号", "参赛企业"],
+        ["1", "示例科技有限公司"],
+        ["序号", "参赛企业"],
+        ["2", "示例材料有限公司"],
+    ]
+    assert _names(pages) == ["示例科技有限公司", "示例材料有限公司"]
+    # 没有表头、只是类别一列写着"保险机构"的：不收"保险机构"
+    assert (
+        _names(
+            [["1", "示例保险股份有限公司", "保险机构"], ["2", "示例财产保险有限公司", "保险机构"]]
+        )
+        == []
+    )
+    # 单写"机构"的不认（网页排版表格的导航里常有）
+    assert _names([["首页", "机构", "新闻"], ["", "示例科技有限公司", ""]]) == []
 
 
 def _wide_xlsx(rows: list[list[object]], width: int = 16_000, blank_rows: int = 0) -> bytes:
@@ -124,6 +213,32 @@ def test_far_rows_have_a_budget(monkeypatch) -> None:
         parse_attachment_result(_far_row_xlsx(5_000), "xlsx")
 
 
+def test_several_full_height_sheets_are_read() -> None:
+    """WPS 常把每张表都带格式拉到最后一行（第 1048576 行）：4 张这样的表照样读（原始行数的上限
+    整份合计，按 8 张这样的表留；独立审阅 12/08）。"""
+    workbook = Workbook()
+    workbook.active.append(["企业名称"])
+    workbook.active.append(["示例科技有限公司"])
+    for index in range(1, 4):
+        workbook.create_sheet(f"表{index}").append(["备注"])
+    output = BytesIO()
+    workbook.save(output)
+    source = zipfile.ZipFile(BytesIO(output.getvalue()))
+    data = BytesIO()
+    last = 1_048_576
+    with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED) as archive:
+        for item in source.infolist():
+            content = source.read(item.filename)
+            if item.filename.startswith("xl/worksheets/sheet"):
+                content = content.replace(
+                    b"</sheetData>",
+                    f'<row r="{last}"><c r="A{last}" t="inlineStr"><is><t>x</t></is></c></row>'
+                    "</sheetData>".encode(),
+                )
+            archive.writestr(item, content)
+    assert [e.name for e in parse_attachment(data.getvalue(), "xlsx")] == ["示例科技有限公司"]
+
+
 def test_spreadsheets_are_read_by_content() -> None:
     xls = (FIXTURES / "heilongjiang_30.xls").read_bytes()
     xlsx = (FIXTURES / "heilongjiang_30.xlsx").read_bytes()
@@ -163,7 +278,7 @@ def test_which_records_are_reread() -> None:
     assert NO_TABLE != LEGACY_NO_TABLE
     assert _rereadable(_record("empty", LEGACY_NO_TABLE))
     assert not _rereadable(_record("empty", NO_TABLE))
-    assert not _rereadable(_record("empty", f"{LEGACY_NO_TABLE}；重读失败：抓取失败：http_error"))
+    assert not _rereadable(_record("empty", f"{LEGACY_NO_TABLE}；重读失败：解析失败：BadZipFile"))
     assert _rereadable(_record("unsupported", parser.OVER_BUDGET))
     assert not _rereadable(_record("unsupported", parser.OVER_BUDGET, "https://a.gov.cn/f/1.pdf"))
     assert _rereadable(_record("unsupported", parser.OVER_BUDGET, "https://a.gov.cn/f/1"), "xlsx")
@@ -284,20 +399,42 @@ def test_reread_that_still_finds_nothing_gets_the_new_text(session) -> None:
     assert fake.calls == [url]
 
 
-def test_failed_reread_keeps_status_and_stops(session) -> None:
-    """重读没成功（打不开）：原状态照旧、原因后面记上，以后不再重读（不占每轮的重读名额）。"""
-    url = "https://kjt.example.gov.cn/files/2026-gone.xlsx"
+def test_reread_that_cannot_be_parsed_stops(session) -> None:
+    """重读读到了、但解析出错（文件坏了）：原状态照旧、原因后面记上，以后不再重读（不占每轮的
+    重读名额）。"""
+    url = "https://kjt.example.gov.cn/files/2026-broken.xlsx"
     document = _direct_list(session, url, date(2026, 11, 2), "empty", LEGACY_NO_TABLE)
-    fake = FakeFetcher({url: FetchResult(url, "http_error", final_url=url, http_status=404)})
+    fake = FakeFetcher({url: _ok(url, b"damaged spreadsheet")})
 
     parse_lists(session, fetcher=fake)
     record = session.query(ListParse).filter_by(document_id=document.id).one()
     assert record.status == "empty"
-    assert record.failure_reason == f"{LEGACY_NO_TABLE}；重读失败：抓取失败：http_error"
+    assert record.failure_reason == f"{LEGACY_NO_TABLE}；重读失败：解析失败：BadZipFile"
     record.attempted_at = datetime.now(UTC) - timedelta(days=1)
     session.commit()
     parse_lists(session, fetcher=fake)
     assert fake.calls == [url]
+
+
+def test_reread_fetch_failure_is_retried_later(session) -> None:
+    """重读时抓取失败（断网、网站维护、打不开）：按平常的抓取失败记、6 小时后再试，不记"重读失败"
+    （那样就再也不读了；独立审阅 12/08）。"""
+    url = "https://kjt.example.gov.cn/files/2026-down.xlsx"
+    document = _direct_list(session, url, date(2026, 11, 2), "empty", LEGACY_NO_TABLE)
+    fake = FakeFetcher({url: FetchResult(url, "network_error", error="连接超时")})
+
+    report = parse_lists(session, fetcher=fake)
+    assert report.rereads == 1
+    record = session.query(ListParse).filter_by(document_id=document.id).one()
+    assert (record.status, record.failure_reason) == ("failed", "抓取失败：network_error")
+    parse_lists(session, fetcher=fake)
+    assert fake.calls == [url]  # 6 小时内不再试
+    record.attempted_at = datetime.now(UTC) - timedelta(hours=7)
+    session.commit()
+    fake.responses[url] = _ok(url, _PROJECTS)
+    parse_lists(session, fetcher=fake)
+    record = session.query(ListParse).filter_by(document_id=document.id).one()
+    assert (record.status, record.entry_count) == ("ok", 1)
 
 
 def test_rereads_are_newest_first_and_limited(session, monkeypatch) -> None:
@@ -398,6 +535,18 @@ def test_only_short_throttle_replies_count(session) -> None:
     record = session.query(ListParse).filter_by(document_id=document.id).one()
     assert (record.status, record.entry_count) == ("ok", 1)
 
+    # 很短，"访问过于频繁"在后半段：也按被限流记（很短的回复整段都看；agy 审阅 12/08）
+    throttle_late = "https://kjt.example.gov.cn/files/2026-j.xlsx"
+    document = _direct_list(session, throttle_late, date(2026, 11, 5))
+    text = "<p>示例</p>" * 120 + "<div>访问过于频繁，请稍后再试</div>"
+    assert 1000 < len(text) <= 2000
+    fake.responses[throttle_late] = FetchResult(
+        throttle_late, "ok", final_url=throttle_late, text=text
+    )
+    parse_lists(session, fetcher=fake)
+    record = session.query(ListParse).filter_by(document_id=document.id).one()
+    assert (record.status, record.failure_reason) == ("failed", THROTTLED_REASON)
+
 
 def test_reread_throttled_again_is_retried_later(session) -> None:
     """以前记成防护页的，重读时又被"访问过于频繁"挡回来：按平常的抓取失败记、6 小时后再试，
@@ -484,3 +633,169 @@ def test_direct_attachment_document_uses_ai_column_picker(session, monkeypatch) 
         "示例智能科技有限公司",
         "示例电子股份有限公司",
     ]
+
+
+def test_throttled_site_is_paused_for_the_round(session) -> None:
+    """网站回了"访问过于频繁"：这一轮不再向它下载（平常的、重读的都不下），别的网站照常；没下的
+    不写库，下一轮再下（独立审阅 12/08）。"""
+    first = "https://kjt.example.gov.cn/files/2026-p1.xlsx"
+    second = "https://kjt.example.gov.cn/files/2026-p2.xlsx"
+    other = "https://jxt.example.gov.cn/files/2026-p3.xlsx"
+    legacy = "https://kjt.example.gov.cn/files/2026-p4.xlsx"
+    _direct_list(session, first, date(2026, 11, 2))
+    blocked = _direct_list(session, second, date(2026, 11, 2))
+    _direct_list(session, other, date(2026, 11, 2))
+    _direct_list(session, legacy, date(2026, 11, 2), "empty", LEGACY_NO_TABLE)
+    throttled = FetchResult(first, "ok", final_url=first, text="访问过于频繁，请稍后再试")
+    fake = FakeFetcher(
+        {
+            first: throttled,
+            second: _ok(second, _PROJECTS),
+            other: _ok(other, _PROJECTS),
+            legacy: _ok(legacy, _PROJECTS),
+        }
+    )
+
+    report = parse_lists(session, fetcher=fake)
+    assert fake.calls == [first, other]
+    assert (report.attachments_fetched, report.attachments_deferred) == (2, 1)
+    assert (report.rereads, report.rereads_pending) == (0, 1)
+    assert session.query(ListParse).filter_by(document_id=blocked.id).count() == 0
+
+    report = parse_lists(session, fetcher=fake)
+    assert fake.calls == [first, other, second, legacy]
+    assert (report.rereads, report.rereads_pending) == (1, 0)
+
+
+def test_paused_site_is_not_reached_through_a_redirect() -> None:
+    """跳转到这一轮已停的网站也不去：每一跳都问（PoliteFetcher 的 hop_allowed）。"""
+
+    class Redirecting(PoliteFetcher):
+        def __init__(self) -> None:  # 不建真的连接
+            self.asked: list[str] = []
+
+        def fetch(self, url, same_address_only=False, hop_allowed=None):
+            for hop in (url, "https://kjt.example.gov.cn/files/real.xlsx"):
+                self.asked.append(hop)
+                if hop_allowed is not None and not hop_allowed(hop, record=True):
+                    return FetchResult(url, "site_paused", final_url=hop)
+            return _ok(url, _PROJECTS)
+
+    fetcher = Redirecting()
+    result = list_service._fetch(
+        fetcher, "https://jxt.example.gov.cn/a.xlsx", {"kjt.example.gov.cn"}
+    )
+    assert result.status == "site_paused"
+    assert list_service._fetch(fetcher, "https://jxt.example.gov.cn/a.xlsx", set()).status == "ok"
+
+
+def _notice(
+    session,
+    page: str,
+    attachment: str,
+    page_record: tuple[str, str | None] | None = None,
+    attachment_record: tuple[str, str | None] | None = None,
+) -> Document:
+    """有详情页、带一个 .xlsx 附件的通知，可带以前的解析记录（状态, 原因）。"""
+    source = session.query(Source).first() or _source(session)
+    now = datetime.now(UTC)
+    document = Document(
+        source_id=source.id,
+        url=page,
+        url_key=page.split("://", 1)[1],
+        title="2026年示例科技项目立项名单公示",
+        publish_date=date(2026, 11, 2),
+        first_seen_at=now,
+        last_seen_at=now,
+        is_baseline=False,
+    )
+    session.add(document)
+    session.flush()
+    session.add(
+        DocumentDetail(
+            document_id=document.id,
+            body_text="名单见附件",
+            fetched_at=now,
+            status="ok",
+            final_url=page,
+            attachments=[
+                DocumentAttachment(position=0, name="名单", url=attachment, extension="xlsx")
+            ],
+        )
+    )
+    for url, kind, record in (
+        (page, "detail", page_record),
+        (attachment, "attachment", attachment_record),
+    ):
+        if record:
+            session.add(
+                ListParse(
+                    document_id=document.id,
+                    source_url=url,
+                    source_kind=kind,
+                    status=record[0],
+                    failure_reason=record[1],
+                    entry_count=1 if record[0] == "ok" else 0,
+                    attempted_at=now - timedelta(days=3),
+                )
+            )
+    session.commit()
+    return document
+
+
+_PAGE_TABLE = (
+    "<html><body><table><tr><td>序号</td><td>承担单位</td></tr>"
+    "<tr><td>1</td><td>示例乙材料有限公司</td></tr></table></body></html>"
+)
+
+
+def test_attachment_and_detail_page_are_reread(session) -> None:
+    """详情页、附件以前都没读出的：都按现在的规则重读一次（独立审阅 12/08 补的用例）。"""
+    page = "https://kjt.example.gov.cn/art/2026/11/2/art_1.html"
+    attachment = "https://kjt.example.gov.cn/files/2026-att.xlsx"
+    document = _notice(
+        session, page, attachment, ("empty", LEGACY_NO_TABLE), ("empty", LEGACY_NO_TABLE)
+    )
+    fake = FakeFetcher(
+        {
+            page: FetchResult(page, "ok", final_url=page, text=_PAGE_TABLE),
+            attachment: _ok(attachment, _PROJECTS),
+        }
+    )
+
+    report = parse_lists(session, fetcher=fake)
+    assert sorted(fake.calls) == sorted([page, attachment])
+    assert report.rereads == 2
+    records = session.query(ListParse).filter_by(document_id=document.id).all()
+    assert {(r.source_kind, r.status) for r in records} == {("detail", "ok"), ("attachment", "ok")}
+    assert sorted(e.name for e in session.query(ListEntry)) == sorted(
+        ["示例乙材料有限公司", "示例智能科技有限公司"]
+    )
+
+
+def test_detail_page_is_not_reread_when_names_are_in_attachments(session) -> None:
+    """附件里已经读出企业名的通知，详情页本身不重读（页面上的表格多半是排版用的）。"""
+    page = "https://kjt.example.gov.cn/art/2026/11/2/art_2.html"
+    attachment = "https://kjt.example.gov.cn/files/2026-att2.xlsx"
+    document = _notice(session, page, attachment, ("empty", LEGACY_NO_TABLE), ("ok", None))
+    session.add(
+        ListEntry(
+            document_id=document.id,
+            source_url=attachment,
+            name="示例智能科技有限公司",
+            normalized_name="示例智能科技有限公司",
+            credit_code=None,
+            sequence="1",
+            category="科技项目",
+            batch=None,
+            region=None,
+        )
+    )
+    session.commit()
+    fake = FakeFetcher({page: FetchResult(page, "ok", final_url=page, text=_PAGE_TABLE)})
+
+    report = parse_lists(session, fetcher=fake)
+    assert fake.calls == []
+    assert (report.rereads, report.rereads_pending) == (0, 0)
+    record = session.query(ListParse).filter_by(document_id=document.id, source_url=page).one()
+    assert (record.status, record.failure_reason) == ("empty", LEGACY_NO_TABLE)

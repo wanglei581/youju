@@ -3246,7 +3246,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--ai-rule", action="store_true", help="通用规则识别出来了也让 AI 写抓取规则")
     p.set_defaults(func=_cmd_try_source)
 
-    p = sub.add_parser("parse-lists", help="补详情并解析政府名单表格和附件（单次最多200个附件）")
+    p = sub.add_parser(
+        "parse-lists",
+        help="补详情并解析政府名单表格和附件（单次最多200个附件，另按现在的规则最多重读100个）",
+    )
     p.add_argument(
         "--since",
         type=date.fromisoformat,

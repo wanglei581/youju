@@ -405,8 +405,8 @@ def _class_xpath(name: str) -> str:
 # "上一篇/下一篇"的 9 个网站，每个网站抽 30 页左右核过）。和上面的不同：找发文机关、文号、发布日期
 # 仍按原来的正文区（_body_node），结果和以前一样——正文区收窄以后，标题落到"正文前面的字"里，
 # 标题里提到的别的文件的文号（"关于废止……〔2021〕38号……的通知"）会被当成这份文件的文号。
-# 网站改版、页面上找不到这里写的元素（或不到 20 字）、或者框里取出来的算不上正文（只有一张图片
-# 这类）时，照旧用原来的正文区（_text_node）。
+# 网站改版、页面上找不到这里写的元素（或不到 20 字）、够 20 字的不止一个（分不清哪个是正文）、
+# 或者框里取出来的算不上正文（只有一张图片这类）时，照旧用原来的正文区（_text_node）。
 _SITE_TEXT_SELECTORS = {
     # 广东生态环境厅：通用规则选到 .content（"现在位置"、来源、"【字体：小 中 大】""分享到"）
     "gdee.gd.gov.cn": '//*[@id="logPanel"]',
@@ -432,8 +432,16 @@ _SITE_TEXT_SELECTORS = {
 }
 # 和 _SITE_TEXT_SELECTORS 配套、只在取正文时跳过的块（XPath 相对正文区）
 _SITE_TEXT_JUNK = {
-    # 广东生态环境厅：正文区末尾的"扫一扫在手机打开当前页"二维码块
-    "gdee.gd.gov.cn": './/div[div[@id="qrcode"]]',
+    # 广东生态环境厅：正文区末尾的"扫一扫在手机打开当前页"二维码块。只认块里就这一句的（二维码
+    # 本身是空的 div）：正文段落要是和二维码放在同一个块里，整块照旧收，不丢正文
+    "gdee.gd.gov.cn": './/div[div[@id="qrcode"]][normalize-space()="扫一扫在手机打开当前页"]',
+}
+# 电脑版、手机版两份正文都在页面上的网站：手机版那份（正文只取电脑版，见上）。youju refetch-bodies
+# 核对去掉的行时手机版那份不作证（outside_body_lines）：两份要是不一样，电脑版缺的段落会被当成
+# 网页上的字
+_SITE_TEXT_COPIES = {
+    "zshbj.zhoushan.gov.cn": '//*[@id="mobile"]',
+    "zjamr.zj.gov.cn": _class_xpath("nr_yd"),
 }
 # 防护页：标题和正文前 500 字里有这些字的，整页当成验证码、限流或要开脚本的挡页，不取（D-013）
 _PROTECTION = re.compile(
@@ -2432,12 +2440,17 @@ def _text_node(
     dialogs: frozenset = frozenset(),
 ) -> tuple[etree._Element | None, frozenset]:
     """取正文用的正文区和区里跳过的块。_SITE_TEXT_SELECTORS 的网站先用那里写的框；框找不到、不到
-    20 字，或者框里取出来的算不上正文（只有一张图片这类）时，照旧用原来的正文区 main_node
-    （_body_node 选的，和加这些规则以前完全一样）。parse_detail 和 outside_body_lines 都用这里，
-    refetch-bodies 核对去掉的行时和取正文是同一个区。"""
+    20 字、够 20 字的不止一个，或者框里取出来的算不上正文（只有一张图片这类）时，照旧用原来的
+    正文区 main_node（_body_node 选的，和加这些规则以前完全一样）。parse_detail 和
+    outside_body_lines 都用这里，refetch-bodies 核对去掉的行时和取正文是同一个区。"""
     selector = _SITE_TEXT_SELECTORS.get(host)
-    node = _longest(root.xpath(selector)) if selector else None
-    if node is not None:
+    boxes = (
+        [n for n in root.xpath(selector) if len(" ".join(_plain_lines(n))) >= 20]
+        if selector
+        else []
+    )
+    if len(boxes) == 1:
+        node = boxes[0]
         skipped = _skipped_blocks(node, host, site_text=True)
         if not _no_body(_plain_lines(node, skipped | dialogs)):
             return node, skipped
@@ -2949,9 +2962,15 @@ def outside_body_lines(html_text: str, url: str) -> list[str] | None:
     body = root.xpath("//body")
     host = (urlsplit(url).hostname or "").lower()
     dialogs = frozenset(_search_throttle_dialogs(root, url))
-    node, skipped = _text_node(root, host, _body_node(root, host), dialogs)
+    main_node = _body_node(root, host)
+    node, skipped = _text_node(root, host, main_node, dialogs)
     if not body or node is None:
         return None
+    # 用了 _SITE_TEXT_SELECTORS 的框时，_SITE_TEXT_COPIES 的手机版那份不作证（包着电脑版的除外）
+    copy_path = _SITE_TEXT_COPIES.get(host) if node is not main_node else None
+    copies = frozenset(
+        e for e in (root.xpath(copy_path) if copy_path else []) if e not in node.iterancestors()
+    )
     # 从 body 开始遍历前，也检查 html 等祖先；隐藏祖先不能被可见子元素“覆盖”。
     if any(
         _unproven_page_element(parent) or not _plain_layout_style(parent.get("style") or "")
@@ -2965,6 +2984,11 @@ def outside_body_lines(html_text: str, url: str) -> list[str] | None:
         if not isinstance(element.tag, str):
             return
         if _unproven_page_element(element):
+            return
+        if element in copies:
+            # 整块不收，前后照样断开（和 _plain_lines 在块级元素后换行一样）
+            if element.tag.lower() in _BLOCK_TAGS:
+                parts.append("\n")
             return
         # 四川真实页面的浅色外框：只认这个已核实的容器和唯一声明，不一般性放行背景/前景颜色。
         known_background = (
@@ -3173,13 +3197,9 @@ def parse_detail(html_text: str, url: str) -> DetailResult:
     # 截，不按正文第一句在整页文字里第一次出现的地方截（标题在上面重复一遍时会截早，漏掉中间的
     # 发布信息）；正文不在页面结构里（从页面自带脚本里取的）时用整页前 700 字。
     # 节点用原来的正文区 meta；它没选到（只选到 _SITE_TEXT_SELECTORS 的框）时和以前没选到正文区
-    # 一样，用整页前 700 字、不看正文的行
-    if meta is None:
-        meta_lines = []
-    elif meta is node:
-        meta_lines = lines
-    else:
-        meta_lines = _plain_lines(meta, _skipped_blocks(meta, host) | dialogs)
+    # 一样，用整页前 700 字、不看正文的行。正文的行也按 meta、跳过的块也按原来的取（不加
+    # _SITE_TEXT_JUNK；meta 恰好就是框时也一样），发文机关、文号和以前一字不差
+    meta_lines = [] if meta is None else _plain_lines(meta, _skipped_blocks(meta, host) | dialogs)
     before = _lines_before(body[0], meta, dialogs) if body and meta is not None else None
     prefix = "\n".join(before)[-700:] if before is not None else plain[:700]
     attachments = _attachments(root, url)

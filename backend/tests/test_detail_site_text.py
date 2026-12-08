@@ -182,3 +182,106 @@ def test_removed_lines_are_page_words_for_refetch() -> None:
     assert lines is not None
     assert "扫一扫在手机打开当前页" in lines
     assert not set(BODY) & set(lines)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        # 20 到 29 字：够当框（20 字），算不上正文（不到 30 字）
+        "<p><img src='/a.jpg'/>示例公司营业执照遗失声明（正本）.jpg</p>",
+        # 只有下载入口（PDF-only 页面）
+        "<p>点击正文：</p><p><a href='/a.pdf'>示例省关于开展示例工作的通知.pdf</a></p>",
+    ],
+)
+def test_site_text_box_that_is_not_a_body_falls_back(content, monkeypatch) -> None:
+    """框够 20 字、但取出来的算不上正文（_no_body）：照旧用原来的正文区，和不用这条规则时一样。"""
+    page = _page("zjamr.zj.gov.cn").replace(_CONTENT, content)
+    url = "https://zjamr.zj.gov.cn/art/2026/12/4/art_2.html"
+    result = parse_detail(page, url)
+    lines = outside_body_lines(page, url)
+    _without_site_text(monkeypatch)
+    assert parse_detail(page, url) == result
+    assert outside_body_lines(page, url) == lines
+
+
+@pytest.mark.parametrize(
+    ("host", "extra"),
+    [
+        # 嘉兴发改委：正文区的类名出现两次
+        (
+            "fzggw.jiaxing.gov.cn",
+            ("<div class='dy-gb'>", "<div class='article-conter'>{}</div><div class='dy-gb'>"),
+        ),
+        # 嘉兴科技局：.cnt-1 下面还有一个够长的 div
+        ("kjj.jiaxing.gov.cn", ("<table><tr><td><a href", "<div>{}</div><table><tr><td><a href")),
+    ],
+)
+def test_two_site_text_boxes_fall_back(host, extra, monkeypatch) -> None:
+    """框里够 20 字的不止一个：分不清哪个是正文，照旧用原来的正文区（独立审阅 12/08）。"""
+    old, new = extra
+    page = _page(host).replace(
+        old, new.format("<p>相关链接：关于开展示例工作的补充说明和材料清单</p>")
+    )
+    url = f"https://{host}/art/2026/12/4/art_3.html"
+    result = parse_detail(page, url)
+    lines = outside_body_lines(page, url)
+    _without_site_text(monkeypatch)
+    assert parse_detail(page, url) == result
+    assert outside_body_lines(page, url) == lines
+
+
+def test_gdee_qr_block_with_body_lines_is_kept() -> None:
+    """二维码块只跳过块里就那一句的；落款和二维码放在同一个块里时整块照旧收，不丢落款（agy 12/08）。"""
+    page = _page("gdee.gd.gov.cn").replace(
+        f"{_CONTENT}<div style='{_GDEE_QR_STYLE}'>",
+        "".join(f"<p>{line}</p>" for line in BODY[:2])
+        + "<div>"
+        + "".join(f"<p>{line}</p>" for line in BODY[2:]),
+    )
+    result = parse_detail(page, "https://gdee.gd.gov.cn/ggtz3126/content/post_2.html")
+    assert tuple(result.body_text.splitlines()) == (*BODY, "扫一扫在手机打开当前页")
+
+
+def test_issuer_uses_the_old_body_lines(monkeypatch) -> None:
+    """找发文机关用原来正文区的行、原来跳过的块（不加二维码块）。广东生态环境厅原来的正文区恰好就是
+    框、落款后面正好 13 行时：原来连着二维码那一行，落款在最后 14 行以外、找不到；只看收窄后的行
+    就找得到了，和以前不一样（独立审阅 12/08）。"""
+    attachments = "".join(f"<p>附件{i}：示例材料{i}.docx</p>" for i in range(1, 14))
+    page = (
+        _page("gdee.gd.gov.cn")
+        .replace(_CONTENT, _CONTENT + attachments)
+        .replace("<div class='content'>", "<div class='main'>")
+    )
+    url = "https://gdee.gd.gov.cn/ggtz3126/content/post_3.html"
+    result = parse_detail(page, url)
+    assert result.body_text.splitlines()[-1] == "附件13：示例材料13.docx"
+    _without_site_text(monkeypatch)
+    old = parse_detail(page, url)
+    assert "扫一扫在手机打开当前页" in old.body_text
+    assert (result.issuer, result.doc_number, result.publish_date) == (
+        old.issuer,
+        old.doc_number,
+        old.publish_date,
+    )
+
+
+@pytest.mark.parametrize(
+    ("host", "mobile"),
+    [
+        ("zjamr.zj.gov.cn", "<div class='nr_content'>"),
+        ("zshbj.zhoushan.gov.cn", "<div class='m-main-body'>"),
+    ],
+)
+def test_mobile_copy_is_not_proof_for_refetch(host, mobile) -> None:
+    """电脑版、手机版两份的网站：手机版那份不给 refetch-bodies 作证。两份要是不一样，电脑版缺的段落
+    不会被当成网页上的字，归"其他变化"要人看（agy 12/08）。"""
+    marker = "<p>手机版多出来的一段：示例事项的补充说明</p>"
+    page = _page(host).replace(mobile, mobile + marker)
+    url = f"https://{host}/art/2026/12/4/art_4.html"
+    assert "手机版多出来的一段" not in parse_detail(page, url).body_text
+    lines = outside_body_lines(page, url)
+    assert lines is not None
+    assert not any("手机版多出来的一段" in line for line in lines)
+    assert not set(BODY) & set(lines)
+    # 页面上别的网页字照样作证
+    assert any("发布日期" in line for line in lines)

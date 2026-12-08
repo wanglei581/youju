@@ -4,7 +4,7 @@ import io
 import re
 import zipfile
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import xlrd
 from docx import Document as DocxDocument
@@ -37,8 +37,9 @@ _NAME_HEADERS_EXACT = (
     "入选企业",
 )
 # 第二遍才认的名称列表头（12/08 线上读不出的名单里看到的写法）：平台、基地、项目类名单写的是
-# 依托、牵头、建设、承担的单位，比赛、评选类写的是参赛的单位。只在原有表头一条也没抽到时才用
-# （_parse_bounded_rows：先按原来的规则读，读得出的结果不变），抽出来的同样要过机构名称规则。
+# 依托、牵头、建设、承担的单位，比赛、评选类写的是参赛的单位。整份文件按原来的读法（原有表头，
+# 配了 AI 时再请 AI 认列）一条也没读出时才用（_second_pass），原来读得出的文件结果一字不变；
+# 抽出来的同样要过机构名称规则。
 # 不收"推荐单位""主管部门""所在单位"：推荐的、主管的是政府部门，所在单位是个人名单里人的单位
 _NAME_HEADERS_MORE = (
     "依托单位",
@@ -62,8 +63,12 @@ _NAME_HEADERS_MORE = (
     "事务所名称",
     "社会组织名称",
 )
-# 第二遍整格相等才认的：别的列名里也常有这几个字（"开户银行名称"是企业的开户行）
-_NAME_HEADERS_MORE_EXACT = ("银行名称", "保险机构", "机构")
+# 第二遍整格相等才认的：别的列名里也常有这几个字（"开户银行名称"是企业的开户行）。不收单写
+# "机构"的：网页排版用的表格里导航常有一格"机构"，12/08 线上读不出的名单里也没有靠它读出的
+_NAME_HEADERS_MORE_EXACT = ("银行名称", "保险机构")
+# 第二遍认作表头的格，去掉括号里的说明以后最多这么多字：数据格里也常有第二遍的词（"……项目建设
+# 单位为……"），表头格都很短
+_SECOND_HEADER_CHARS = 15
 _CODE_HEADERS = ("统一社会信用代码", "统一信用代码", "社会信用代码")
 _REGION_HEADERS = ("所在地", "注册地", "所属地区", "所属区市", "地区", "地市", "区县", "所属区县")
 _PERSON_HEADERS = ("联系人", "法定代表人", "负责人", "姓名", "电话", "身份证", "手机号", "银行账号")
@@ -77,9 +82,10 @@ _MAX_TEXT_CHARS = 8 * 1024 * 1024
 # 137 万个、0.6 秒读完）。这种表按去掉末尾空白格、空行以后的样子算预算（_TableBudget trim）；
 # 原始格数另有这个上限，免得每行都很宽的文件拖住整批解析（2000 万格本机约 2 秒）
 _MAX_RAW_CELLS = 20_000_000
-# 原始行数（含空行）的上限：行号跳着写的文件，中间缺的行读出来都是空行、一个格子也没有，只限格数
-# 拦不住（几 KB 的文件把行号写到二十亿，要空转几分钟）。一张表最多 1048576 行，留几张表的余量
-_MAX_RAW_ROWS = 4_000_000
+# 原始行数（含空行）的上限，整份文件合计：行号跳着写的文件，中间缺的行读出来都是空行、一个格子
+# 也没有，只限格数拦不住（几 KB 的文件把行号写到二十亿，要空转几分钟）。一张表最多 1048576 行，
+# WPS 常把每张表都带格式拉到最后一行，按 8 张这样的表留（本机空转 800 多万行 1 秒多）
+_MAX_RAW_ROWS = 8 * 1_048_576
 # 以前按原始格数算预算、因此没读的 .xlsx 记的是这句（service 按它重读一次）；去掉空白格以后
 # 仍超的记下面两句，和它不一样
 OVER_BUDGET = "暂不支持超过安全解析预算的表格（行列或单元格过多）"
@@ -100,6 +106,8 @@ class _TableBudget:
     text_chars: int = 0
     raw_cells: int = 0
     raw_rows: int = 0
+    # 按原来的读法看过的表（_main_entries 记下），整份文件一条也没读出时第二遍再看（_second_pass）
+    tables: list[list[list[object]]] = field(default_factory=list)
 
     def read(
         self, rows: Iterable[list[object] | tuple[object, ...]], *, trim: bool = False
@@ -205,24 +213,50 @@ def parse_table_rows(
 ) -> list[ParsedEntry]:
     """仅在明确的企业/机构名称表头之下抽取，避免把人员名单误收。
 
-    原有表头一条也没抽到时，再按 _NAME_HEADERS_MORE 找一遍；还没有、又传了 pick_name_column 时，
-    请 AI 认出名称列再抽（见 youju.ai.tables）；抽出的名称同样要通过机构名称规则。
+    规则一条也没抽到、又传了 pick_name_column 时，请 AI 认出名称列再抽（见 youju.ai.tables）；
+    抽出的名称同样要通过机构名称规则。不传 _budget（单独读一张表）时这张表就是整份文件：
+    这样还一条也没有，再按 _NAME_HEADERS_MORE 找一遍（_second_pass）；传了 _budget 的由读整份
+    文件的地方最后统一找。
     _trim：按去掉空白格以后的样子算预算（只给 .xlsx 用，见 _TableBudget.read）。
     """
-    materialized = (_budget or _TableBudget()).read(rows, trim=_trim)
-    return _parse_bounded_rows(materialized, pick_name_column)
+    budget = _budget or _TableBudget()
+    entries = _main_entries(budget.read(rows, trim=_trim), pick_name_column, budget)
+    if entries or _budget is not None:
+        return entries
+    return _second_pass(budget)
 
 
-def _parse_bounded_rows(
-    materialized: list[list[object]], pick_name_column: NameColumnPicker | None
+def _main_entries(
+    materialized: list[list[object]],
+    pick_name_column: NameColumnPicker | None,
+    budget: _TableBudget,
 ) -> list[ParsedEntry]:
-    # 先照原来的表头读：读得出的结果和以前一样，第二遍只补原来一条也没读出的表
-    output = _rule_entries(materialized) or _rule_entries(
-        materialized, _NAME_HEADERS_MORE, _NAME_HEADERS_MORE_EXACT
-    )
+    """原来的读法：原有表头；一条也没抽到、又传了 pick_name_column 时请 AI 认列。读过的表记在
+    budget.tables，整份文件一条也没读出时第二遍再看。"""
+    budget.tables.append(materialized)
+    output = _rule_entries(materialized)
     if output or pick_name_column is None:
         return output
     return _picked_entries(materialized, pick_name_column)
+
+
+def _second_pass(budget: _TableBudget) -> list[ParsedEntry]:
+    """第二遍：整份文件按原来的读法一条也没读出时，按 _NAME_HEADERS_MORE 把读过的表再找一遍。
+    只在这时用：原来读得出的文件（哪怕只读出其中一张表）结果不变，别的表里专家的机构、另一类
+    名单的单位不会因为第二遍记成上榜。"""
+    return [entry for rows in budget.tables for entry in _rule_entries(rows, second=True)]
+
+
+def _second_header_index(headers: list[str]) -> int | None:
+    """第二遍的名称列表头：第一个带第二遍的词、去掉括号里的说明不超过 _SECOND_HEADER_CHARS 字的格
+    （数据格里也常有这些词，"……项目建设单位为……"这种长句不算）。"""
+    for i, header in enumerate(headers):
+        if (
+            len(_HEADER_NOTE.sub("", header)) <= _SECOND_HEADER_CHARS
+            and _header_index([header], _NAME_HEADERS_MORE, _NAME_HEADERS_MORE_EXACT) is not None
+        ):
+            return i
+    return None
 
 
 def _picked_entries(rows: list[list[object]], pick: NameColumnPicker) -> list[ParsedEntry]:
@@ -258,18 +292,30 @@ def _picked_entries(rows: list[list[object]], pick: NameColumnPicker) -> list[Pa
     return output
 
 
-def _rule_entries(
-    rows: list[list[object]],
-    terms: tuple[str, ...] = _NAME_HEADERS,
-    exact: tuple[str, ...] = _NAME_HEADERS_EXACT,
-) -> list[ParsedEntry]:
+def _rule_entries(rows: list[list[object]], *, second: bool = False) -> list[ParsedEntry]:
+    """second：第二遍（_second_pass），认表头比原来的严，因为数据格里也常有第二遍的词（类别一列
+    写"机构"，项目名里带"建设单位"）：表头格要短（_second_header_index）；已经认了表头、这一行在
+    原来的名称列上是个机构名称的是数据行，不当新表头；读出第一家以后表头就定下来，后面的行都当
+    数据。抽出来的名称本身就是表头的字（"参赛企业""保险机构"，多页表格每页重复的表头）的不要。"""
     output: list[ParsedEntry] = []
     headers: list[str] | None = None
     indices: tuple[int, int | None, int | None, int | None] | None = None
     for row in rows:
         cells = [_cell(value) for value in row]
         current = [normalize_name(value) for value in cells]
-        name_index = _header_index(current, terms, exact)
+        if not second:
+            name_index = _header_index(current, _NAME_HEADERS, _NAME_HEADERS_EXACT)
+        elif output:
+            name_index = None
+        else:
+            name_index = _second_header_index(current)
+            if (
+                name_index is not None
+                and indices is not None
+                and indices[0] < len(cells)
+                and valid_org_name(cells[indices[0]].strip(), None)
+            ):
+                name_index = None
         if name_index is not None:
             headers = current
             indices = (
@@ -291,6 +337,8 @@ def _rule_entries(
             else None
         )
         if not valid_org_name(raw_name, code):
+            continue
+        if second and _second_header_index([normalize_name(raw_name)]) is not None:
             continue
         sequence = cells[sequence_i] if sequence_i is not None and sequence_i < len(cells) else ""
         sequence = sequence if re.fullmatch(r"\d{1,8}", sequence) else None
@@ -337,7 +385,7 @@ def parse_html_tables(
             [cell.text_content() for cell in tr.xpath("./th|./td")] for tr in table.xpath(".//tr")
         )
         entries.extend(parse_table_rows(rows, pick_name_column, _budget=budget))
-    return _unique(entries)
+    return _unique(entries or _second_pass(budget))
 
 
 def _check_zip(data: bytes) -> None:
@@ -551,7 +599,7 @@ def parse_attachment_result(
         if not found["has_text"]:
             reason = f"；{failure_reason}" if failure_reason else ""
             raise ValueError(f"暂不支持扫描件{reason}")
-        entries.extend(_parse_bounded_rows(rows, pick_name_column))
+        entries.extend(_main_entries(rows, pick_name_column, budget))
     elif extension in {"xlsx", "xls", "et"}:
         entries.extend(_sheet_entries(data, extension, pick_name_column, budget))
     elif extension == "docx":
@@ -564,4 +612,4 @@ def parse_attachment_result(
         raise ValueError("暂不支持旧版或专有格式")
     else:
         raise ValueError("暂不支持此附件格式")
-    return AttachmentParse(_unique(entries), failure_reason)
+    return AttachmentParse(_unique(entries or _second_pass(budget)), failure_reason)
