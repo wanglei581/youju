@@ -170,13 +170,23 @@ def test_migration_schema_operations(monkeypatch):
     assert [c[0] for c in calls] == ["create_table", "create_index", "drop_index", "drop_table"]
 
 
-def test_auto_merge_default_off(monkeypatch):
+def test_auto_merge_default_off(monkeypatch, caplog):
     from youju.config import Settings
 
     monkeypatch.delenv("YOUJU_REPOST_AUTO_MERGE", raising=False)
     assert Settings(_env_file=None).repost_auto_merge is False
-    monkeypatch.setenv("YOUJU_REPOST_AUTO_MERGE", "true")
-    assert Settings(_env_file=None).repost_auto_merge is True
+    for value, on in (("1", True), ("0", False), ("", False)):
+        monkeypatch.setenv("YOUJU_REPOST_AUTO_MERGE", value)
+        assert Settings(_env_file=None).repost_auto_merge is on, value
+    # 只认 0 和 1（和 D-135 的开关一样）：写成别的值按关处理、记一行，配置照样读得出来，
+    # 本机 worker 不会因为手改错一个开关就起不来；写的值不回显
+    for value in ("true", "2", "开启了", " 1", "yes"):
+        monkeypatch.setenv("YOUJU_REPOST_AUTO_MERGE", value)
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="youju.config"):
+            assert Settings(_env_file=None).repost_auto_merge is False, value
+        assert "YOUJU_REPOST_AUTO_MERGE 只认 0 和 1" in caplog.text, value
+        assert "开启了" not in caplog.text and "yes" not in caplog.text
 
 
 def test_short_core_titles_are_not_merged(example):

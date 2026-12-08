@@ -3116,7 +3116,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser(
         "repost-groups",
-        help="把同一份部里通知的各地版本归成转发组（待人工确认；所有组必须人工确认）",
+        help="把同一份部里通知的各地版本归成转发组（开关开着、抽查过了门时特征明确的组自动确认，其余的待人工确认）",
     )
     p.add_argument(
         "--full",
