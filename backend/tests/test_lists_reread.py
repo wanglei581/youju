@@ -15,6 +15,7 @@ from youju.lists import service as list_service
 from youju.lists.parser import parse_attachment, parse_attachment_result, parse_table_rows
 from youju.lists.service import (
     LEGACY_NO_TABLE,
+    LEGACY_PROTECTED,
     LEGACY_UNSUPPORTED,
     NO_TABLE,
     _rereadable,
@@ -333,6 +334,50 @@ def test_throttled_download_is_retried_later(session) -> None:
     parse_lists(session, fetcher=fake)
     record = session.query(ListParse).filter_by(document_id=document.id).one()
     assert (record.status, record.failure_reason) == ("unsupported", "暂不支持防护页或验证码")
+
+
+def test_only_short_throttle_replies_count(session) -> None:
+    """只认很短的"访问过于频繁"回复；长网页里带这几个字的和以前一样按防护页记，只写"请稍后再试"
+    的照常读。"""
+    long_page = "https://kjt.example.gov.cn/files/2026-d.xlsx"
+    document = _direct_list(session, long_page, date(2026, 11, 2))
+    text = "<html><script>var tip='访问过于频繁';</script>" + "<p>示例</p>" * 400 + "</html>"
+    fake = FakeFetcher({long_page: FetchResult(long_page, "ok", final_url=long_page, text=text)})
+    parse_lists(session, fetcher=fake)
+    record = session.query(ListParse).filter_by(document_id=document.id).one()
+    assert (record.status, record.failure_reason) == ("unsupported", "暂不支持防护页或验证码")
+
+    retry_tip = "https://kjt.example.gov.cn/files/2026-e.xlsx"
+    document = _direct_list(session, retry_tip, date(2026, 11, 3))
+    fake.responses[retry_tip] = FetchResult(
+        retry_tip, "ok", final_url=retry_tip, content=_PROJECTS, text="网络异常，请稍后再试"
+    )
+    parse_lists(session, fetcher=fake)
+    record = session.query(ListParse).filter_by(document_id=document.id).one()
+    assert (record.status, record.entry_count) == ("ok", 1)
+
+
+def test_reread_throttled_again_is_retried_later(session) -> None:
+    """以前记成防护页的，重读时又被"访问过于频繁"挡回来：按平常的抓取失败记、6 小时后再试，
+    不记"重读失败"（那样就再也不试了）。"""
+    url = "https://kjt.example.gov.cn/files/2026-f.xlsx"
+    document = _direct_list(session, url, date(2026, 11, 2), "unsupported", LEGACY_PROTECTED)
+    throttled = FetchResult(url, "ok", final_url=url, text="<div>访问过于频繁，请稍后再试</div>")
+    fake = FakeFetcher({url: throttled})
+
+    report = parse_lists(session, fetcher=fake)
+    assert report.rereads == 1
+    record = session.query(ListParse).filter_by(document_id=document.id).one()
+    assert (record.status, record.failure_reason) == ("failed", "抓取失败：访问过于频繁")
+    parse_lists(session, fetcher=fake)
+    assert fake.calls == [url]  # 6 小时内不再试
+    record.attempted_at = datetime.now(UTC) - timedelta(hours=7)
+    session.commit()
+    fake.responses[url] = _ok(url, _PROJECTS)
+    report = parse_lists(session, fetcher=fake)
+    assert report.rereads == 0
+    record = session.query(ListParse).filter_by(document_id=document.id).one()
+    assert (record.status, record.entry_count) == ("ok", 1)
 
 
 def test_direct_et_list_is_read(session) -> None:

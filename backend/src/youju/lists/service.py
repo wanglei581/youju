@@ -63,10 +63,13 @@ NO_TABLE = "没有识别到企业或机构名称表格"
 REREAD_LIMIT = 100
 PERMANENT = {"ok", "empty", "unsupported"}
 _PROTECTED = re.compile(r"验证码|人机验证|安全验证|访问过于频繁|异常访问")
-# 网站嫌下载太快、回一句"访问过于频繁，请稍后再试"（12/08 浙江多个网站的附件下载都会这样回）：
-# 是暂时的，按抓取失败记、过 6 小时再试。以前和验证码页一样记"暂不支持防护页或验证码"、不再重试，
-# 这样记下的重读一次（_rereadable）
-_THROTTLED = re.compile(r"访问过于频繁|请稍后再试")
+# 网站嫌下载太快、回一句"访问过于频繁，请稍后再试"（12/08 浙江多个网站的附件下载都会这样回，整个
+# 回复只有几十个字节）：是暂时的，按抓取失败记、过 6 小时再试。以前和验证码页一样记"暂不支持防护页
+# 或验证码"、不再重试，这样记下的重读一次（_rereadable）。只认很短的回复（_THROTTLE_MAX_CHARS 字
+# 以内）；长网页里带这几个字的和以前一样按防护页记
+_THROTTLED = re.compile(r"访问过于频繁")
+_THROTTLE_MAX_CHARS = 2000
+THROTTLED_REASON = "抓取失败：访问过于频繁"
 LEGACY_PROTECTED = "暂不支持防护页或验证码"
 
 log = logging.getLogger(__name__)
@@ -211,7 +214,15 @@ def _save(
     record = session.scalar(
         select(ListParse).where(ListParse.document_id == doc.id, ListParse.source_url == url)
     )
-    if failure and record is not None and (reread or _cut_below_limit(record)):
+    # 按现在的规则重读时又被"访问过于频繁"挡回来的：是暂时的，往下按平常的抓取失败记（failed，
+    # 6 小时后再试，不再占重读的名额）。能重读的记录（_rereadable）都没有名单，不会清掉已读到的企业
+    throttled_reread = reread and failure == THROTTLED_REASON
+    if (
+        failure
+        and record is not None
+        and (reread or _cut_below_limit(record))
+        and not throttled_reread
+    ):
         # 重读以前被截断的名单没成功：原来的条目和状态照旧。不能因为一次失败清掉已读到的企业，
         # 也不能把 ok/empty/扫描件这些永久状态变成每 6 小时重试的 failed。
         # 抓取失败（网站临时出错）留着原话，6 小时后再试；解析出错、仍是扫描件等确定的结果
@@ -295,9 +306,12 @@ def _parse_source(
         _save(session, doc, url, kind, classification, None, "文件超过20MB", reread=reread)
         return
     head = response.text[:1000]
-    if _THROTTLED.search(head) and not re.search(r"验证码|人机验证|安全验证", head):
-        reason = "抓取失败：访问过于频繁"
-        _save(session, doc, url, kind, classification, None, reason, reread=reread)
+    if (
+        len(response.text) <= _THROTTLE_MAX_CHARS
+        and _THROTTLED.search(head)
+        and not re.search(r"验证码|人机验证|安全验证", head)
+    ):
+        _save(session, doc, url, kind, classification, None, THROTTLED_REASON, reread=reread)
         return
     try:
         partial_reason = None
