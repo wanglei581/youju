@@ -81,13 +81,21 @@ _SECOND_ENDINGS = tuple(
 # 词后面加"名单"的（"建设单位名单"）也算，但这一行要有两种以上的字：只有一格（或合并成一格）的
 # "2026年建设单位名单"是表格的标题，下面的列不一定是这些单位
 _SECOND_LIST_ENDINGS = tuple(f"{term}名单" for term in _NAME_HEADERS_MORE)
-# 第二遍：整格是这些字、又没有第二遍名称列的行，也是别的表的表头（个人名单、推荐汇总表等）。
-# 类别一列也可能整格写着"推荐单位""主管部门"，所以当前表头下的数据行（_data_row）不算
+# 第二遍：整格是这些字、又没有第二遍名称列的行，也是别的表的表头（个人名单、推荐汇总表等）；
+# 以"姓名"结尾的格（"专家姓名""负责人姓名"）也算（_foreign_word）。类别一列也可能整格写着
+# "推荐单位""主管部门"，所以当前表头下的数据行（_data_row）不算
 _FOREIGN_HEADERS = ("姓名", "所在单位", "工作单位", "推荐单位", "主管部门", "职称", "职务")
 # 第二遍：类别一列常写的泛称（"国有企业""民营企业""金融机构""高新技术企业"）过得了机构名称规则，
-# 但不是哪一家，不当机构名称（_org_name）。12/08 线上读不出的名单里，读出的名称没有以"企业""机构"
-# 结尾的
-_GENERIC_NAME = re.compile(r"[一-鿿]{1,6}(?:企业|机构)")
+# 但不是哪一家，没有信用代码的不当机构名称（_org_name）。12/08 线上读不出的名单里，读出的名称没有
+# 以"企业""机构"结尾的
+# 第二遍：表头字的结尾（见 _header_word）
+_HEADER_WORD_ENDINGS = ("单位", "企业", "机构", "名称", "高校")
+_GENERIC_NAME = re.compile(r"[\u4e00-\u9fff]{1,6}(?:企业|机构)")
+# 第二遍：分节行里名称格以外只能有的分节编号（"一、""（二）""3.""第一批"），见 _section_row
+_SECTION_MARK = re.compile(
+    r"[（(]?(?:[一二三四五六七八九十]{1,3}|\d{1,2})[）)、.．]?"
+    r"|第[一二三四五六七八九十\d]{1,3}(?:类|批|部分|组)"
+)
 _CODE_HEADERS = ("统一社会信用代码", "统一信用代码", "社会信用代码")
 _REGION_HEADERS = ("所在地", "注册地", "所属地区", "所属区市", "地区", "地市", "区县", "所属区县")
 _PERSON_HEADERS = ("联系人", "法定代表人", "负责人", "姓名", "电话", "身份证", "手机号", "银行账号")
@@ -338,22 +346,33 @@ def _data_row(cells: list[str], indices: tuple[int, int | None, int | None, int 
 
 def _org_name(name: str, code: str | None) -> bool:
     """第二遍的机构名称：过得了机构名称规则，本身不像第二遍的表头（"参赛企业"），也不是类别一列
-    常写的泛称（"国有企业""金融机构"，_GENERIC_NAME）。"""
+    常写的泛称（"国有企业""金融机构"，_GENERIC_NAME；有信用代码的照收，比如"某某合伙企业"）。"""
     normalized = normalize_name(name)
     return (
         valid_org_name(name, code)
         and _second_header_index([normalized]) is None
-        and _GENERIC_NAME.fullmatch(normalized) is None
+        and (code is not None or _GENERIC_NAME.fullmatch(normalized) is None)
+    )
+
+
+def _section_row(cells: list[str], name_index: int) -> bool:
+    """第二遍：分节行——名称列上写着"参赛企业"这种字，别的格空着或只是分节编号（"一、"）。不是
+    表头：原来的表头（信用代码、地区、序号列）照旧用，"读出过企业"也不变。"""
+    return all(
+        not cell or i == name_index or _SECTION_MARK.fullmatch(cell) is not None
+        for i, cell in enumerate(cells)
     )
 
 
 def _header_word(cell: str) -> bool:
-    """第二遍：这一格是表头字——不超过 6 个字、以"单位"结尾（"配合单位""参与单位"），或在
-    _FOREIGN_HEADERS 里，或是第二遍的名称列表头。数据行的名称格是机构名称或人名，不会是这些。"""
+    """第二遍：这一格是表头字——不超过 6 个字、以 _HEADER_WORD_ENDINGS 结尾（"配合单位""合作企业"
+    "合作机构""项目名称""合作高校"），或是别的表才有的表头字（_foreign_word），或是第二遍的名称列
+    表头。cell 要先规范化（normalize_name：去掉空格、全角括号改半角）。数据行的名称格是机构全称或
+    人名，不会是这么短的一格。"""
     bare = _bare_header(cell)
     return (
-        (len(bare) <= 6 and bare.endswith("单位"))
-        or bare in _FOREIGN_HEADERS
+        (len(bare) <= 6 and bare.endswith(_HEADER_WORD_ENDINGS))
+        or _foreign_word(cell)
         or _second_header_index([cell]) is not None
     )
 
@@ -362,14 +381,19 @@ def _inherit(
     new: tuple[int, int | None, int | None, int | None],
     old: tuple[int, int | None, int | None, int | None],
 ) -> tuple[int, int | None, int | None, int | None]:
-    """第二遍：名称列没变的新表头（"一、参赛企业"这种分节行）没写的信用代码、地区、序号列沿用
-    原来的，不然靠信用代码才算机构的名称（"……经营部"）就读不出了。"""
+    """第二遍：两行的表头（第一行有"序号"格、没有名称列，第二行有名称列）：第二行没写的信用代码、
+    地区、序号列用第一行的，不然后面序号是数字的数据行认不出、靠信用代码才算机构的"……经营部"读不出。"""
     return (
         new[0],
         old[1] if new[1] is None else new[1],
         old[2] if new[2] is None else new[2],
         old[3] if new[3] is None else new[3],
     )
+
+
+def _name(cells: list[str], indices: tuple[int, int | None, int | None, int | None]) -> str:
+    """第二遍：这一行名称列上的字（去掉前后空格），名称列超出这一行的是空的。"""
+    return cells[indices[0]].strip() if indices[0] < len(cells) else ""
 
 
 def _numbered(cells: list[str], column: int | None) -> bool:
@@ -404,9 +428,16 @@ def _sequence_header(headers: list[str]) -> bool:
     return _sequence_column(headers) is not None
 
 
+def _foreign_word(cell: str) -> bool:
+    """第二遍：别的表才有的表头字——去掉括号里的说明、末尾的标记以后在 _FOREIGN_HEADERS 里，或以
+    "姓名"结尾（"专家姓名"）。"""
+    bare = _bare_header(cell)
+    return bare in _FOREIGN_HEADERS or bare.endswith("姓名")
+
+
 def _foreign_header(headers: list[str]) -> bool:
-    """第二遍：这一行有一格就是"姓名""所在单位"这类别的表才有的表头字（_FOREIGN_HEADERS）。"""
-    return any(_bare_header(cell) in _FOREIGN_HEADERS for cell in headers)
+    """第二遍：这一行有一格是"姓名""所在单位"这类别的表才有的表头字（_foreign_word）。"""
+    return any(_foreign_word(cell) for cell in headers)
 
 
 def _fragment(cells: list[str]) -> bool:
@@ -488,19 +519,22 @@ def _rule_entries(
     写"建设单位""参赛企业"，项目名里带"承担单位"）：表头格要短、以第二遍的词结尾
     （_second_header_index）。有第二遍名称列、又有一格就是"序号"的行是拿得准的表头，直接当新表头。
     没有第二遍名称列、带"序号"格的行是别的表的表头（个人名单、推荐汇总表等，第一张表也一样），
-    后面先不读（stopped）；带"姓名""所在单位"这类格（_FOREIGN_HEADERS）的也是，当前表头下的数据行
-    （_data_row，类别一列写着"主管部门"）除外。别的像表头的行：
+    后面先不读（stopped）；带"姓名""所在单位""专家姓名"这类格（_foreign_word）的也是，当前表头下
+    的数据行（_data_row，类别一列写着"主管部门"）和紧跟在当前表头下面、名称列上空着的行（两行的
+    表头，"项目负责人"下面分"姓名""职称"）除外。别的像表头的行：
     - 和当前表头一模一样（分页、分批的表重复的表头）：照旧按它读；
-    - 只有一格有字、前面空着（_fragment，上一页没完的一行）：不是表头，紧跟在让后面先不读的那行
-      表头下面的除外（两行的表头，第二行只有一格）；
+    - 只有一格有字、前面空着（_fragment，上一页没完的一行）：不是表头。紧跟在让后面先不读的那行
+      表头下面的（两行的表头，第二行只有一格）、还没有表头时下面几行在它这一列上有机构名称的
+      （序号一列没写表头的两列表）除外；
     - 先不读的时候：那张表序号列上是数字的是它的数据行；不是的、下面几行在它的名称列上有机构
-      名称（_supported）的当新表头，接着读（两行的表头、个人名单后面接着的名单）；
-    - 正在读的时候：当前表头下的数据行（_data_row）不当新表头；名称列和当前一样的当新表头（读的
-      还是这一列，没写的信用代码、地区、序号列沿用原来的，_inherit）；下面几行在它的名称列上有
-      机构名称的当新表头；没有的不当表头——这张表里已经读出企业的照旧往下读（多半是类别一列恰好
+      名称（_supported）的当新表头，接着读（两行的表头——紧跟在第一行下面的，没写的序号、信用代码、
+      地区列用第一行的，_inherit；个人名单后面接着的名单）；
+    - 正在读的时候：当前表头下的数据行（_data_row）和分节行（_section_row："一、参赛企业"）不当
+      新表头；名称列和当前一样的当新表头（读的还是这一列）；下面几行在它的名称列上有机构名称的当
+      新表头；没有的不当表头——这张表里已经读出企业的照旧往下读（多半是类别一列恰好
       写着第二遍词的数据行），还没读出的（新表的开头）原来的名称列上有字、或者原来的名称列上是
-      "配合单位"这种表头字（_header_word）的，分不清或就是另一张表，后面先不读（读错列会把别的
-      名称记成上榜）。
+      "配合单位""合作企业""项目名称"这种表头字（_header_word）的，分不清或就是另一张表，后面先
+      不读（读错列会把别的名称记成上榜）。
     还没有表头时，像表头的行（只剩一格的除外）就当表头。机构名称在第二遍不收"国有企业"这类泛称
     （_org_name）。
     starts：几张表连在一起读时（PDF 各页的表）每张表第一行的行号，到了就重新算"读出过企业"：
@@ -512,7 +546,11 @@ def _rule_entries(
     found = False  # 第二遍：当前表头下、这张表里读出过企业
     stopped = False  # 第二遍：后面先不读（见上）
     stop_sequence: int | None = None  # 第二遍：先不读的那张表的序号列
-    stop_row: int | None = None  # 第二遍：让后面先不读的那一行
+    # 第二遍：让后面先不读的那行别的表的表头（行号、各列）。紧跟在它下面的像表头的行是两行的表头
+    # 的第二行（只剩一格的也算，没写的列用它的，见 _inherit）
+    stop_row: int | None = None
+    stop_columns: tuple[int, int | None, int | None, int | None] | None = None
+    header_row: int | None = None  # 当前表头的行号
     last_filled: int | None = None  # 上一行有字的行号
     for number, row in enumerate(rows):
         if number in starts:
@@ -522,7 +560,6 @@ def _rule_entries(
         previous = last_filled
         if any(cells):
             last_filled = number
-        inherit = False
         if not second:
             name_index = _header_index(current, _NAME_HEADERS, _NAME_HEADERS_EXACT)
         else:
@@ -532,16 +569,27 @@ def _rule_entries(
                     _foreign_header(current)
                     and not stopped
                     and not (indices is not None and _data_row(cells, indices))
+                    and not (
+                        indices is not None and previous == header_row and not _name(cells, indices)
+                    )
                 ):
                     # 别的表的表头：后面先不读，不能接着用前面的表头读
                     stopped = True
                     stop_sequence = _sequence_column(current)
                     stop_row = number
+                    stop_columns = _columns(current, 0)
             elif not _sequence_header(current) and not (
                 headers is not None and _same_header(current, headers)
             ):
                 following = rows[number + 1 : number + 1 + _SUPPORT_ROWS * 4]
-                if _fragment(cells) and not (stopped and previous == stop_row):
+                if _fragment(cells) and not (
+                    (stopped and previous == stop_row)
+                    or (
+                        indices is None
+                        and not stopped
+                        and _supported(following, _columns(current, name_index))
+                    )
+                ):
                     name_index = None
                 elif stopped:
                     # 先不读的地方：那张表的数据行不算；下面几行在它的名称列上有机构名称的才当新表头
@@ -550,24 +598,28 @@ def _rule_entries(
                     ):
                         name_index = None
                 elif indices is not None:
-                    if _data_row(cells, indices):
+                    if _data_row(cells, indices) or (
+                        name_index == indices[0] and _section_row(cells, name_index)
+                    ):
                         name_index = None
-                    elif name_index == indices[0]:
-                        inherit = True
-                    elif not _supported(following, _columns(current, name_index)):
+                    elif name_index != indices[0] and not _supported(
+                        following, _columns(current, name_index)
+                    ):
                         # 不当新表头。这张表里已经读出企业的照旧往下读；还没读出的、原来的名称列上
                         # 有字的分不清是新表的表头还是数据行，原来的名称列上是表头字的就是另一张表，
                         # 后面先不读
-                        old = cells[indices[0]].strip() if indices[0] < len(cells) else ""
-                        if old and (not found or _header_word(old)):
+                        if _name(cells, indices) and (
+                            not found or _header_word(current[indices[0]])
+                        ):
                             stopped = True
                             stop_sequence = indices[3]
-                            stop_row = number
                         name_index = None
         if name_index is not None:
-            columns = _columns(current, name_index)
-            indices = _inherit(columns, indices) if inherit and indices is not None else columns
+            indices = _columns(current, name_index)
+            if stopped and stop_columns is not None and previous == stop_row:
+                indices = _inherit(indices, stop_columns)
             headers = current
+            header_row = number
             found = stopped = False
             continue
         if indices is None or headers is None or stopped:

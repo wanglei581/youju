@@ -350,6 +350,17 @@ def test_second_pass_looks_only_a_few_rows_ahead(monkeypatch) -> None:
     assert _names(rows) == ["示例甲研究院"]
     assert len(seen) == 200
     assert max(seen) <= parser._SUPPORT_ROWS * 4
+    # 看下面 3 行有字的：牵头的政府部门下面第 3 行才是企业的照样当表头，第 4 行才是的不当（独立
+    # 审阅 12/08 第八轮补的例子）
+    people = [
+        ["序号", "姓名", "所在单位"],
+        ["1", "示例人员", "示例丙大学"],
+        ["承担单位", "项目名称"],
+    ]
+    offices = [["示例市某某局", "示例项目"], ["示例市某某委员会", "示例项目"]]
+    company = [["示例甲科技有限公司", "示例项目"]]
+    assert _names([*people, *offices, *company]) == ["示例甲科技有限公司"]
+    assert _names([*people, *offices, ["示例市某某办公室", "示例项目"], *company]) == []
 
 
 def test_second_pass_stops_at_another_tables_header(monkeypatch) -> None:
@@ -442,6 +453,23 @@ def test_second_pass_two_row_headers_and_lists_after_other_tables(monkeypatch) -
         ["2", "示例项目二", "示例乙研究院"],
     ]
     assert _names(single) == ["示例甲科技有限公司", "示例乙研究院"]
+    # 两行的表头第二行没写的序号列用第一行的：后面序号是数字、类别写着"主管部门"的是数据行，
+    # 不当别的表的表头（agy 审阅 12/08 第九轮）
+    with_category = [
+        ["序号", "项目", "类别"],
+        ["", "承担单位", ""],
+        ["1", "示例市某某局", "主管部门"],
+        ["2", "示例甲大学", "企业"],
+    ]
+    assert _fields(with_category) == [("示例甲大学", None, "2", None)]
+    # 个人名单后面隔了几行才接着的名单不是两行的表头，不用个人名单的序号列（"批次"不当序号）
+    later = [
+        ["序号", "姓名", "所在单位"],
+        ["1", "示例人员", "示例丙大学"],
+        ["批次", "承担单位"],
+        ["2026", "示例甲科技有限公司"],
+    ]
+    assert _fields(later) == [("示例甲科技有限公司", None, None, None)]
     tables = [
         [["序号", "文件名称", "文号"], ["1", "示例文件", "示例文号1号"]],
         [["依托单位", "平台名称"], ["示例乙研究院", "示例平台"]],
@@ -623,20 +651,65 @@ def test_second_pass_generic_category_names() -> None:
         ["3", "示例丙材料有限公司", "金融机构"],
     ]
     assert _names(no_header) == []
+    # 有信用代码的照收（"某某合伙企业"）；没有信用代码的短名称以"企业"结尾的不收（agy 审阅 12/08
+    # 第九轮；线上读不出的名单里读出的名称没有以"企业""机构"结尾的）
+    partnership = [["序号", "承担单位", "统一社会信用代码"], ["1", "示例某某合伙企业", ""]]
+    assert _names(partnership) == []
+    partnership[1][2] = "91330ABCDEFGHJKLMD"
+    assert _names(partnership) == ["示例某某合伙企业"]
+    # 泛称只认 8 个字以内的，更长的以"企业""机构"结尾的照收（独立审阅 12/08 第八轮补的例子）
+    for name in ("示例市某某质量检验检测机构", "示例市某某贸易合伙企业"):
+        assert _names([["序号", "承担单位"], ["1", name]]) == [name]
+
+
+def _fields(rows) -> list[tuple[str, str | None, str | None, str | None]]:
+    return [(e.name, e.credit_code, e.sequence, e.region) for e in parse_table_rows(rows)]
 
 
 def test_second_pass_section_rows_keep_columns() -> None:
-    """名称列上写着"参赛企业"的分节行（"一、参赛企业"）当新表头，没写的信用代码、地区、序号列沿用
-    原来的：靠信用代码才算机构的"……经营部"照样读出，序号、地区也在（agy 审阅 12/08 第八轮）。"""
+    """分节行（名称列上写着"参赛企业"，别的格空着或只是"一、"这种编号）不是表头：原来的信用代码、
+    地区、序号列照旧用，靠信用代码才算机构的"……经营部"照样读出；分节行出现几次都一样；"读出过
+    企业"也不变，后面类别一列写着"建设单位"的数据行照旧往下读（agy 审阅 12/08 第八、九轮）。"""
     rows = [
         ["序号", "承担单位", "统一社会信用代码", "所在地"],
         ["1", "示例甲有限公司", "", "示例市"],
         ["一、", "参赛企业", "", ""],
         ["2", "示例乙经营部", "91330ABCDEFGHJKLMD", "示例市"],
     ]
-    assert [(e.name, e.credit_code, e.sequence, e.region) for e in parse_table_rows(rows)] == [
+    assert _fields(rows) == [
         ("示例甲有限公司", None, "1", "示例市"),
         ("示例乙经营部", "91330ABCDEFGHJKLMD", "2", "示例市"),
+    ]
+    again = [
+        ["承担单位", "统一社会信用代码"],
+        ["参赛企业", ""],
+        ["示例甲大学", ""],
+        ["参赛企业", ""],
+        ["示例乙经营部", "91330ABCDEFGHJKLMD"],
+    ]
+    assert [name for name, *_ in _fields(again)] == ["示例甲大学", "示例乙经营部"]
+    found = [
+        ["承担单位", "类别"],
+        ["示例甲大学", "企业"],
+        ["参赛企业", ""],
+        ["示例市某某局", "建设单位"],
+        ["示例乙研究院", "企业"],
+    ]
+    assert _names(found) == ["示例甲大学", "示例乙研究院"]
+
+
+def test_second_pass_same_column_header_uses_its_own_columns() -> None:
+    """名称列和当前一样、但写了别的列名的新表头（同一张表里另起的表）用它自己的列，不沿用原来的：
+    原来的序号列上这张表写的是"批次"，不能把"2026"记成序号（agy 审阅 12/08 第九轮）。"""
+    rows = [
+        ["序号", "依托单位", "所在地", "统一社会信用代码"],
+        ["1", "示例甲大学", "示例市", ""],
+        ["批次", "承担单位", "统一社会信用代码", "项目名称"],
+        ["2026", "示例乙研究院", "91330ABCDEFGHJKLMD", "示例项目"],
+    ]
+    assert _fields(rows) == [
+        ("示例甲大学", None, "1", "示例市"),
+        ("示例乙研究院", "91330ABCDEFGHJKLMD", None, None),
     ]
 
 
@@ -659,6 +732,141 @@ def test_second_pass_header_words_after_entries() -> None:
         ["示例乙科技有限公司", "示例项目", "运营单位"],
     ]
     assert _names(long_value) == ["示例甲材料有限公司", "示例乙科技有限公司"]
+
+
+def test_second_pass_more_header_words() -> None:
+    """原来的名称列上是表头字（_header_word）的是另一张表的表头，后面先不读：以"单位""企业""机构"
+    "名称""高校"结尾的短格（"合作企业"）、别的表才有的表头字（"姓名"）、第二遍的名称列表头（"申报
+    主体"）都算；先去掉空格、全角括号里的说明再看（两位独立审阅 12/08 第八轮）。"""
+    words = (
+        "配合单位",
+        "合作企业",
+        "合作机构",
+        "项目名称",
+        "合作高校",
+        "配 合 单 位",
+        "配合单位（盖章）",
+    )
+    for word in words:
+        rows = [
+            ["序号", "所在地", "申报主体"],
+            ["1", "示例市", "示例甲科技有限公司"],
+            ["任务", "牵头单位", word],
+            ["示例任务", "示例市某某局", "示例丙科技有限公司"],
+        ]
+        assert _names(rows) == ["示例甲科技有限公司"], word
+    person = [
+        ["承担单位", "项目名称"],
+        ["示例甲科技有限公司", "示例项目"],
+        ["姓名", "参赛单位"],
+        ["示例人员", "待定"],
+        ["示例丙大学", "待定"],
+    ]
+    assert _names(person) == ["示例甲科技有限公司"]
+    subject = [
+        ["类别", "承担单位"],
+        ["重点", "示例甲科技有限公司"],
+        ["牵头单位", "申报主体"],
+        ["一组", "示例乙科技有限公司"],
+    ]
+    assert _names(subject) == ["示例甲科技有限公司"]
+
+
+def test_second_pass_other_tables_header_words() -> None:
+    """名单后面接着别的表、表头里有"姓名""工作单位""职称"这类格（去掉括号里的说明以后；以"姓名"
+    结尾的"专家姓名"也算）：后面先不读，不把人的单位记成上榜（独立审阅 12/08 第八轮）。"""
+    words = (
+        "姓名",
+        "所在单位",
+        "工作单位",
+        "推荐单位",
+        "主管部门",
+        "职称",
+        "职务",
+        "推荐单位（盖章）",
+        "专家姓名",
+    )
+    for word in words:
+        rows = [
+            ["承担单位", "项目名称"],
+            ["示例甲科技有限公司", "示例项目"],
+            [word, "人数"],
+            ["示例丙大学", "3"],
+        ]
+        assert _names(rows) == ["示例甲科技有限公司"], word
+
+
+def test_second_pass_person_columns_under_the_header() -> None:
+    """两行的表头，第二行是"项目负责人""联系人"下面分的"姓名""职称""电话"（紧跟在表头下面、名称
+    列上空着）：不是别的表的表头，照旧读（两位独立审阅 12/08 第八轮）。不紧跟在表头下面的、名称列
+    上有字的，和以前一样是别的表的表头，后面先不读。"""
+    rows = [
+        ["序号", "承担单位", "项目负责人", ""],
+        ["", "", "姓名", "职称"],
+        ["1", "示例甲科技有限公司", "示例人员", "教授"],
+        ["2", "示例乙有限公司", "示例人员", "研究员"],
+    ]
+    assert _fields(rows) == [
+        ("示例甲科技有限公司", None, "1", None),
+        ("示例乙有限公司", None, "2", None),
+    ]
+    contact = [
+        ["序号", "承担单位", "联系人", ""],
+        ["", "", "姓名", "电话"],
+        ["1", "示例甲科技有限公司", "示例人员", "见附件"],
+    ]
+    assert _names(contact) == ["示例甲科技有限公司"]
+    after_entries = [rows[0], rows[2], rows[1], rows[3]]
+    assert _names(after_entries) == ["示例甲科技有限公司"]
+    name_filled = [["承担单位", "类别"], ["姓名", "职称"], ["示例甲科技有限公司", "企业"]]
+    assert _names(name_filled) == []
+
+
+def test_second_pass_header_with_one_cell_at_the_start() -> None:
+    """还没有表头时，只有一格有字、前面空着的行（序号一列没写表头的两列表）：下面几行在它这一列上
+    有机构名称的当表头（独立审阅 12/08 第八轮）。下面没有的、先不读的时候（个人名单后面上一页没完
+    的一行）照旧不当表头。"""
+    rows = [["", "承担单位"], ["1", "示例甲科技有限公司"], ["2", "示例乙有限公司"]]
+    assert _names(rows) == ["示例甲科技有限公司", "示例乙有限公司"]
+    third = [["", "", "参赛企业"], ["2", "示例项目", "示例甲科技有限公司"]]
+    assert _names(third) == ["示例甲科技有限公司"]
+    unsupported = [
+        ["", "参赛企业"],
+        ["示例甲材料有限公司", "国有企业"],
+        ["示例乙科技有限公司", "民营企业"],
+        ["示例丙科技有限公司", "集体企业"],
+        ["示例丁科技有限公司", "示例戊科技有限公司"],
+    ]
+    assert _names(unsupported) == []
+    stopped = [
+        ["序号", "姓名", "所在单位"],
+        ["1", "示例人员", "示例丙大学"],
+        ["", "承担单位", ""],
+        ["示例甲科技有限公司", "示例乙科技有限公司", ""],
+    ]
+    assert _names(stopped) == []
+    # 已经有表头、正在读的时候也照旧不当表头（续页上没完的一行），接着按原来的名称列读
+    under_header = [
+        ["申报主体", "类别", "合作单位"],
+        ["示例甲材料有限公司", "企业", "示例丁大学"],
+        ["", "", "参赛企业"],
+        ["示例乙科技有限公司", "企业", "示例丙科技有限公司"],
+    ]
+    assert _names(under_header) == ["示例甲材料有限公司", "示例乙科技有限公司"]
+
+
+def test_second_pass_stop_keeps_the_sequence_column() -> None:
+    """正在读的表里出现分不清的像表头的行、后面先不读以后：这张表序号列上是数字的行仍是它的数据行，
+    不当新表头（类别一列写着"参赛企业"的那行不解开；独立审阅 12/08 第八轮补的例子）。"""
+    rows = [
+        ["序号", "承担单位", "类别"],
+        ["", "有关单位", "建设单位"],
+        ["1", "示例项目", "待定"],
+        ["2", "示例项目", "待定"],
+        ["3", "示例项目", "参赛企业"],
+        ["4", "示例项目", "示例甲科技有限公司"],
+    ]
+    assert _names(rows) == []
 
 
 def test_header_marks_are_stripped_from_the_end() -> None:
@@ -1002,7 +1210,8 @@ def test_reread_gone_link_is_not_retried(session, response, retried) -> None:
 
     parse_lists(session, fetcher=fake)
     record = session.query(ListParse).filter_by(document_id=document.id).one()
-    reason = f"抓取失败：{response.status}"
+    # 429 和"访问过于频繁"一样记（独立审阅 12/08 第八轮）
+    reason = THROTTLED_REASON if response.http_status == 429 else f"抓取失败：{response.status}"
     if retried:
         assert (record.status, record.failure_reason) == ("failed", reason)
     else:
@@ -1191,6 +1400,21 @@ def test_late_block_words_in_a_short_page_are_read_like_main(session) -> None:
         assert (record.status, record.entry_count) == ("ok", 1)
 
 
+def test_late_block_words_in_a_long_page_are_ignored_like_main(session) -> None:
+    """长网页里验证码这类字在 1000 字以后才有的：和 main 一样不看，读不出就记读不出（独立审阅 12/08
+    第八轮补的例子）。"""
+    page = "https://kjt.example.gov.cn/art/2026/11/2/art_longlate.html"
+    attachment = "https://kjt.example.gov.cn/files/2026-longlate.xlsx"
+    text = f"<html><body>{'<p>示例</p>' * 280}<p>请输入验证码</p></body></html>"
+    assert text.index("验证码") > 2000
+    _notice(session, page, attachment, attachment_record=("ok", None))
+    fake = FakeFetcher({page: FetchResult(page, "ok", final_url=page, text=text)})
+
+    parse_lists(session, fetcher=fake)
+    record = session.query(ListParse).filter_by(source_url=page).one()
+    assert (record.status, record.failure_reason) == ("empty", NO_TABLE)
+
+
 def test_late_block_words_keep_a_parse_failure(session) -> None:
     """附件网址回了一个很短的网页、验证码这类字在 1000 字以后：读的时候出错的照旧记出错（和 main
     一样，"解析失败"的 6 小时后再试），不改成不再读的验证页（合规审阅 12/08 第五轮）。"""
@@ -1335,9 +1559,10 @@ def test_throttled_site_is_paused_for_the_round(session) -> None:
     assert (report.rereads, report.rereads_pending) == (1, 0)
 
 
-def test_throttle_after_a_redirect_pauses_both_sites(session) -> None:
-    """跳转到别的网站以后才回"访问过于频繁"：网址本身的网站和跳转后的网站这一轮都不再去，没读的
-    算在"待下次"里（独立审阅 12/08 第四轮）。"""
+@pytest.mark.parametrize("http_429", [False, True])
+def test_throttle_after_a_redirect_pauses_both_sites(session, http_429) -> None:
+    """跳转到别的网站以后才回"访问过于频繁"（或 429）：网址本身的网站和跳转后的网站这一轮都不再去，
+    没读的算在"待下次"里（独立审阅 12/08 第四轮；429 是第八轮补的例子）。"""
     start = "https://jxt.example.gov.cn/files/2026-r1.xlsx"
     landed = "https://kjt.example.gov.cn/files/real.xlsx"
     same_start = "https://jxt.example.gov.cn/files/2026-r2.xlsx"
@@ -1347,7 +1572,13 @@ def test_throttle_after_a_redirect_pauses_both_sites(session) -> None:
         _direct_list(session, url, date(2026, 11, 2))
     fake = FakeFetcher(
         {
-            start: FetchResult(start, "ok", final_url=landed, text="访问过于频繁，请稍后再试"),
+            start: (
+                FetchResult(
+                    start, "http_error", final_url=landed, http_status=429, error="HTTP 429"
+                )
+                if http_429
+                else FetchResult(start, "ok", final_url=landed, text="访问过于频繁，请稍后再试")
+            ),
             same_start: _ok(same_start, _PROJECTS),
             same_landed: _ok(same_landed, _PROJECTS),
             other: _ok(other, _PROJECTS),
@@ -1543,6 +1774,97 @@ def test_throttled_attachment_pauses_the_site(session, http_429) -> None:
     assert sorted(e.name for e in session.query(ListEntry)) == sorted(
         ["示例智能科技有限公司", "示例智能科技有限公司", "示例乙材料有限公司"]
     )
+
+
+@pytest.mark.parametrize("http_429", [False, True])
+def test_repeated_throttle_does_not_pause_the_site(session, http_429) -> None:
+    """上一次就被"访问过于频繁"挡回（或回 429）的网址又被挡回：多半是它自己的问题，不停这个网站，
+    同一网站后面的附件这一轮照常下——不然每一轮都先试它、一挡回就停站，后面的一直读不到（独立审阅
+    12/08 第八轮）。没被挡过的网址被挡回照样停。"""
+    page = "https://www.example.gov.cn/art/2026/11/2/art_5.html"
+    stuck = "https://kjt.example.gov.cn/files/2026-s1.xlsx"
+    fresh = "https://kjt.example.gov.cn/files/2026-s2.xlsx"
+    later = "https://kjt.example.gov.cn/files/2026-s3.xlsx"
+    after = "https://kjt.example.gov.cn/files/2026-s4.xlsx"
+    _notice(
+        session,
+        page,
+        stuck,
+        attachment_record=("failed", THROTTLED_REASON),
+        more=(fresh, later, after),
+    )
+
+    def throttled(url: str) -> FetchResult:
+        if http_429:
+            return FetchResult(url, "http_error", final_url=url, http_status=429, error="HTTP 429")
+        return FetchResult(url, "ok", final_url=url, text="访问过于频繁，请稍后再试")
+
+    fake = FakeFetcher(
+        {
+            page: FetchResult(page, "ok", final_url=page, text="<p>名单见附件</p>"),
+            stuck: throttled(stuck),
+            fresh: _ok(fresh, _PROJECTS),
+            later: throttled(later),
+            after: _ok(after, _PROJECTS),
+        }
+    )
+
+    report = parse_lists(session, fetcher=fake)
+    assert fake.calls == [page, stuck, fresh, later]
+    assert (report.attachments_fetched, report.attachments_deferred) == (3, 1)
+    records = {record.source_url: record for record in session.query(ListParse)}
+    assert set(records) == {page, stuck, fresh, later}
+    assert records[stuck].failure_reason == records[later].failure_reason == THROTTLED_REASON
+    assert records[fresh].status == "ok"
+
+
+@pytest.mark.parametrize("status", [404, 503])
+def test_other_http_errors_do_not_pause_the_site(session, status) -> None:
+    """附件回 404、503 这类别的 HTTP 错误：只记这个附件抓取失败，不停这个网站，同一网站的下一个
+    附件照常下（独立审阅 12/08 第八轮补的例子）。"""
+    page = "https://www.example.gov.cn/art/2026/11/2/art_6.html"
+    first = "https://kjt.example.gov.cn/files/2026-e1.xlsx"
+    second = "https://kjt.example.gov.cn/files/2026-e2.xlsx"
+    _notice(session, page, first, more=(second,))
+    error = FetchResult(first, "http_error", final_url=first, http_status=status, error="HTTP")
+    fake = FakeFetcher(
+        {
+            page: FetchResult(page, "ok", final_url=page, text="<p>名单见附件</p>"),
+            first: error,
+            second: _ok(second, _PROJECTS),
+        }
+    )
+
+    report = parse_lists(session, fetcher=fake)
+    assert fake.calls == [page, first, second]
+    assert (report.attachments_fetched, report.attachments_deferred) == (2, 0)
+    record = session.query(ListParse).filter_by(source_url=first).one()
+    assert (record.status, record.failure_reason) == ("failed", "抓取失败：http_error")
+
+
+def test_deadline_on_a_normal_read_is_saved_like_main(session) -> None:
+    """平常读（不是重读）时到了这一轮的期限：和 main 一样记抓取失败、6 小时后再试，算下载过（独立
+    审阅 12/08 第八轮补的例子；线上读名单的取页器不设期限）。"""
+    url = "https://kjt.example.gov.cn/files/2026-late.xlsx"
+    document = _direct_list(session, url, date(2026, 11, 2))
+    fake = FakeFetcher({url: FetchResult(url, "deadline", final_url=url, error="到了这一轮的期限")})
+
+    report = parse_lists(session, fetcher=fake)
+    assert (report.attachments_fetched, report.attachments_deferred) == (1, 0)
+    record = session.query(ListParse).filter_by(document_id=document.id).one()
+    assert (record.status, record.failure_reason) == ("failed", "抓取失败：deadline")
+
+
+def test_reread_skips_a_record_that_changed(session) -> None:
+    """要重读的清单里那条记录在读之前已经变了（这一轮别处读过，不再是要重读的那几种）：不读、不占
+    名额（独立审阅 12/08 第八轮补的例子）。"""
+    url = "https://kjt.example.gov.cn/files/2026-changed.xlsx"
+    document = _direct_list(session, url, date(2026, 11, 2), "ok", None)
+    info = list_service.classify_title(document.title, None)
+    fake = FakeFetcher({url: _ok(url, _PROJECTS)})
+    item = (document, info, url, "xlsx", "detail")
+    assert list_service._reread(session, [item], fake, None, list_service._AIStats()) == (0, 0)
+    assert fake.calls == []
 
 
 def test_detail_page_is_not_reread_when_names_are_in_attachments(session) -> None:
