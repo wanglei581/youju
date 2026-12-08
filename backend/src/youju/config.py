@@ -1,5 +1,6 @@
 """运行配置：全部从环境变量（前缀 YOUJU_）或 backend/.env 读取。"""
 
+import logging
 import re
 from datetime import date
 from functools import lru_cache
@@ -8,6 +9,8 @@ from typing import Literal
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+log = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_SOURCES_CSV = REPO_ROOT / "docs" / "数据来源" / "全国来源清单_P0_v1.csv"
@@ -50,6 +53,10 @@ class Settings(BaseSettings):
     template_newdocs: dict | None = None
     # 定时任务真正发送订阅消息（云托管开放接口服务）；不开时只演练。与是否信任请求头分开设置
     send_wx_messages: bool = False
+    # 默认关；打开前须先通过 100 组抽查门禁。关闭后下一轮 repost-groups 退回自动确认。
+    # 开关 YOUJU_REPOST_AUTO_MERGE 只认 0 和 1，没配（空）当 0（关）；写成别的值时按关处理并记一行
+    # （和 D-135 的 YOUJU_DEADLINE_AUTO_VERIFY 一样），不至于整个配置读不出来、本机 worker 起不来
+    repost_auto_merge: bool = False
     # 用户协议和隐私保护指引的当前版本，和小程序 content/legal.js 的 version 一致。
     # 版本号按时间可排序（2026-10、2026-11……），后端和小程序都直接比字符串：
     # 同意过更新的版本也算同意了旧的。
@@ -266,6 +273,19 @@ class Settings(BaseSettings):
     @classmethod
     def _empty_season_date(cls, value):
         return None if value == "" else value
+
+    @field_validator("repost_auto_merge", mode="before")
+    @classmethod
+    def _repost_auto_merge_switch(cls, value):
+        if isinstance(value, bool):
+            return value
+        if value in (None, "", "0"):
+            return False
+        if value == "1":
+            return True
+        # 不回显写的值：粘错时可能是别的配置项甚至密钥
+        log.warning("YOUJU_REPOST_AUTO_MERGE 只认 0 和 1，现在写的是别的值，按关处理")
+        return False
 
     @classmethod
     def settings_customise_sources(

@@ -2666,6 +2666,63 @@ def test_local_set_config_switch(tmp_path):
 
 
 @needs_bash
+def test_local_set_config_repost_auto_merge_switch(tmp_path):
+    """转发组自动合并的开关（D-129 ②）也只在本机：和截止日期自动核对一样只收 0 或 1，回显写清是哪个
+    开关；两个开关可以一起给，只给一个时另一个原样留着。"""
+    shutil.copy(SELFHOST / "local" / "set-config.sh", tmp_path)
+    env = tmp_path / ".env"
+    env.write_text(
+        "YOUJU_AI_MODEL=deepseek-chat\nYOUJU_DEADLINE_AUTO_VERIFY=1\nYOUJU_REPOST_AUTO_MERGE=0\n",
+        encoding="utf-8",
+    )
+    script = ["bash", str(tmp_path / "set-config.sh")]
+
+    code, out = _tty([*script, "--only", "YOUJU_REPOST_AUTO_MERGE=1"], "")
+    assert code == 0, out
+    assert env.read_text(encoding="utf-8") == (
+        "YOUJU_AI_MODEL=deepseek-chat\nYOUJU_DEADLINE_AUTO_VERIFY=1\nYOUJU_REPOST_AUTO_MERGE=1\n"
+    )
+    assert "YOUJU_REPOST_AUTO_MERGE=1（转发组自动合并：开）" in out
+    assert "截止日期自动核对" not in out
+
+    # 两个一起给：各写各的，回显各写各的名字
+    code, out = _tty(
+        [*script, "--only", "YOUJU_DEADLINE_AUTO_VERIFY=0", "YOUJU_REPOST_AUTO_MERGE=0"], ""
+    )
+    assert code == 0, out
+    assert env.read_text(encoding="utf-8") == (
+        "YOUJU_AI_MODEL=deepseek-chat\nYOUJU_DEADLINE_AUTO_VERIFY=0\nYOUJU_REPOST_AUTO_MERGE=0\n"
+    )
+    assert "YOUJU_DEADLINE_AUTO_VERIFY=0（截止日期自动核对：关）" in out
+    assert "YOUJU_REPOST_AUTO_MERGE=0（转发组自动合并：关）" in out
+
+    # .env 里还没有这一项（旧安装）：加在最后；粘贴里给也行
+    env.write_text("YOUJU_AI_MODEL=deepseek-chat\n", encoding="utf-8")
+    code, out = _tty(script, "YOUJU_REPOST_AUTO_MERGE=1\nYOUJU_AI_MODEL=deepseek-chat\n#END 1\n")
+    assert code == 0, out
+    assert env.read_text(encoding="utf-8") == (
+        "YOUJU_AI_MODEL=deepseek-chat\nYOUJU_REPOST_AUTO_MERGE=1\n"
+    )
+
+    # 只收 0 或 1（空的也不收），有一项不对整批不写；写错的值不回显
+    before = env.read_bytes()
+    for args, typed, wrong in [
+        ([*script, "--only", "YOUJU_REPOST_AUTO_MERGE=true"], "", "YOUJU_REPOST_AUTO_MERGE=true"),
+        ([*script, "--only", "YOUJU_REPOST_AUTO_MERGE="], "", None),
+        (
+            [*script, "--only", "YOUJU_DEADLINE_AUTO_VERIFY=1", "YOUJU_REPOST_AUTO_MERGE=2"],
+            "",
+            "YOUJU_REPOST_AUTO_MERGE=2",
+        ),
+        (script, f"YOUJU_REPOST_AUTO_MERGE=yes\n{_end_line(0)}\n", "YOUJU_REPOST_AUTO_MERGE=yes"),
+    ]:
+        code, out = _tty(args, typed)
+        assert code == 1 and ("只能是 0 或 1" in out or "格式不对" in out), (args, out)
+        assert wrong is None or wrong not in out, (args, out)
+        assert env.read_bytes() == before, args
+
+
+@needs_bash
 def test_shared_show_ai_prints_route_and_only_a_key_fingerprint(tmp_path):
     defs = _functions(tmp_path)
     key = "sk-0123456789abcdef0123456789abcdef"
