@@ -36,6 +36,7 @@ test('搜索结果行：近 30 天和全部的份数一样时只写份数，不�
   assert.equal(summary({ chipTime: '近 30 天', total: 1, totalAll: 1 }), '近30天1份');
   assert.equal(summary({ chipTime: '近 30 天', total: 3, totalAll: 9 }), '近30天3份·共9份');
   assert.equal(summary({ chipTime: '近 7 天', total: 0, totalAll: 0 }), '近7天0份');
+  assert.equal(summary({ chipTime: '近 30 天', total: 0, totalAll: 5 }), '近30天0份·共5份');
   assert.equal(summary({ chipTime: '不限', total: 9, totalAll: 9 }), '9份');
   // 全部份数还没拿到（旧接口没给）时也不写"共  份"
   assert.equal(summary({ chipTime: '近 30 天', total: 3, totalAll: undefined }), '近30天3份');
@@ -51,6 +52,8 @@ test('"已核对"一栏的说明按实际核对到的项写：只有截止日期
   // 有认不出的核对项（没写 type、以后加了别的 type）就用总的说法，不硬套名字、也不漏说
   assert.equal(interpret.resultView({ verified: [{ value: '核对值', quote: '核对原句' }] }).verifiedNote, '这一栏的内容已对照原文核对。');
   assert.equal(interpret.resultView({ verified: [DEADLINE, { type: '新类', value: '核对值', quote: '核对原句' }] }).verifiedNote, '这一栏的内容已对照原文核对。');
+  // 没有核对项时这一栏本来就不显示；说明也不会是空的
+  assert.equal(interpret.resultView({ verified: [] }).verifiedNote, '这一栏的内容已对照原文核对。');
   // 条款对照用同一个说明
   assert.equal(clause.resultView({ rows: [], verified: [DEADLINE] }).verifiedNote, '截止日期已对照原文核对。');
 });
@@ -82,7 +85,7 @@ test('核对过的时间只写到分；没有时间、别的写法照原样', ()
 
 test('去掉了摘录时：后台那句"部分内容未通过校验"换成说清楚的话、写去掉了几句；后台别的提示照原样；整份拒答时不显示', () => {
   const said = (result) => interpret.resultView(result).warning;
-  const text = (count) => `另有${count}句 AI 摘录没能和原文逐字对上或重复，已去掉。`;
+  const text = (count) => `另有${count}句 AI 摘录没通过原文逐字核对，或和别的摘录重复，已去掉。`;
   assert.equal(said({ warning: '部分内容未通过校验', dropped: 3 }), text(' 3 '));
   assert.equal(said({ warning: '部分内容未通过校验', dropped: 1 }), text(' 1 '));
   assert.equal(said({ warning: ' 部分内容未通过校验 ', dropped: 2 }), text(' 2 '));
@@ -100,6 +103,13 @@ test('去掉了摘录时：后台那句"部分内容未通过校验"换成说清
     assert.ok(output.includes(text(' 2 ')), file);
     assert.ok(!output.includes('部分内容未通过校验'), file);
     const refused = html.render(piece(file, WARNING_CARD), { result: view.resultView({ rows: [], items: [], warning: '部分内容未通过校验', dropped: 5, refusal: '拒答原文' }) });
-    assert.ok(!refused.includes('已去掉') && !refused.includes('部分内容未通过校验'), file);
+    assert.equal(refused.trim(), '', file);
   }
+});
+
+test('后台给的那句和小程序认的是同一句：后台改了字这里会失败，免得小程序悄悄显示原句', () => {
+  const backend = read('../../backend/src/youju/ai/interpret.py');
+  assert.match(backend, /"warning": "部分内容未通过校验" if result\["dropped"\] else None,/);
+  assert.match(backend, /"dropped": sum\(reasons\.values\(\)\),/);
+  assert.match(read('utils/ai-interpret.js'), /const DROPPED_WARNING = '部分内容未通过校验';/);
 });

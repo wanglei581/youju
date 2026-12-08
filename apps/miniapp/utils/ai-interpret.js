@@ -47,7 +47,7 @@ function clock(time) {
   return m ? `${m[1]}:${m[2]}` : text;
 }
 
-// 后台去掉了和原文逐字对不上（含太短、带脱敏内容、格式不对）或重复的摘录时，给 warning "部分内容未通过校验"，
+// 后台去掉了没通过原文逐字核对（找不到、对上多处、太短、带脱敏内容、格式不对）或和别的摘录重复的摘录时，给 warning "部分内容未通过校验"，
 // dropped 是去掉的条数。原来直接显示那句话，看不出是哪部分、其余还能不能信（12/08 走查）；后台的结果会缓存、
 // 旧结果里也还是那句，所以在这里换成说清楚的话。后台别的提示照原样显示；整份拒答时已经说了没有有效条目，不再显示
 const DROPPED_WARNING = '部分内容未通过校验';
@@ -56,7 +56,7 @@ function warningText(result) {
   if (!warning || result.refusal) return '';
   if (warning !== DROPPED_WARNING) return warning;
   const count = Number.isSafeInteger(result.dropped) && result.dropped > 0 ? ` ${result.dropped} ` : '几';
-  return `另有${count}句 AI 摘录没能和原文逐字对上或重复，已去掉。`;
+  return `另有${count}句 AI 摘录没通过原文逐字核对，或和别的摘录重复，已去掉。`;
 }
 
 // 结果页（10/17 创始人试用后精简）：同一句原文只出现一次，标出它同时属于哪几类；
