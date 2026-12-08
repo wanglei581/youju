@@ -187,9 +187,10 @@ function withRetry(attempt, method, token, opts) {
   return run(0).then((value) => { finish(); return value; }, (err) => { finish(); throw err; });
 }
 
-// 这一次最多等多久：HTTPS 模式不超过离期限剩下的时间（至少 1 秒），读数据总共最多约 30 秒；云托管照旧
+// 这一次最多等多久：HTTPS 模式不超过离期限剩下的时间（剩下不到 1 秒按 1 秒算），也不超过调用方自己定的时间，
+// 读数据总共最多约 30 秒；云托管照旧
 function attemptTimeout(timeout, left) {
-  return HTTPS ? Math.max(1000, Math.min(timeout, left)) : timeout;
+  return HTTPS ? Math.min(timeout, Math.max(1000, left)) : timeout;
 }
 
 // 15 秒没有返回：算超时（读数据的请求在期限内会再试：云托管 90 秒，HTTPS 30 秒）

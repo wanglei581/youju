@@ -254,4 +254,7 @@ test('我的数据改关注名称：超过 40 个字时按字截，不把表情�
   }, { wx: { showModal: (m) => m.success({ confirm: true, content: LONG_NAME }), showToast() {} } });
   page.rename({ currentTarget: { dataset: { id: 7, name: '旧名称' } } }); await flush();
   assert.deepEqual(plain(renamed), [{ id: 7, name: `${'高'.repeat(39)}😀` }]);
+  // 原名已经是这 40 个字、只在后面多打了字：截完和原名一样，不发改名请求
+  page.rename({ currentTarget: { dataset: { id: 8, name: `${'高'.repeat(39)}😀` } } }); await flush();
+  assert.equal(renamed.length, 1);
 });

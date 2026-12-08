@@ -189,10 +189,10 @@ Page({
       confirmText: '保存',
       success: (res) => {
         if (!res.confirm) return;
-        const next = (res.content || '').trim();
+        // 先按字截到 40 个字（服务端也按字数算，不把表情截成半个），再看和原名是不是一样
+        const next = Array.from((res.content || '').trim()).slice(0, 40).join('');
         if (!next || next === name) return;
-        // 按字截（服务端也按字数算），不把表情截成半个
-        api.renameFollow(id, Array.from(next).slice(0, 40).join(''))
+        api.renameFollow(id, next)
           .then(() => { wx.showToast({ title: '已改名', icon: 'none' }); this.load(); })
           .catch((err) => wx.showToast({ title: err.message || '没改成，请稍后再试', icon: 'none' }));
       },
