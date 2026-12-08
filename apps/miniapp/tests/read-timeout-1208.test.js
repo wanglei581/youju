@@ -103,6 +103,13 @@ test('读数据（HTTPS）：每次最多等 15 秒，超时就再发一次、�
   r = await outcome(s, (api) => api.request('/api/v1/calendar'));
   assert.deepEqual(r.value, { ok: 1 });
   assert.deepEqual(s.at(), [0, 16500]);
+  // 调用方自己定的时间不到 1 秒时照它的等，不抬到 1 秒
+  s = retryApi([]);
+  r = await outcome(s, (api) => api.request('/api/v1/calendar', null, { timeout: 500 }));
+  assert.equal(r.error && r.error.timeout, true);
+  assert.deepEqual(s.at(), [0, 2000, 5500, 11000, 19500]);
+  assert.deepEqual(s.timeouts(), [500, 500, 500, 500, 500]);
+  assert.equal(r.at, 20000);
   // 先很快失败、再超时：后面那次只等到 30 秒为止，总共不超过 30 秒
   s = retryApi([{ after: 200, fail: true }, null, null]);
   r = await outcome(s, (api) => api.request('/api/v1/calendar'));
