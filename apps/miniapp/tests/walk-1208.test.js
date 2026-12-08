@@ -120,10 +120,14 @@ function https() {
   };
   // 定时器由测试手动触发：不真等 15、30 秒
   const setTimer = (fn, delay) => { const id = next; next += 1; timers.push({ id, fn, delay }); return id; };
+  // 时钟也固定不走：HTTPS 模式每次等待按"离期限还剩多少"截，真时钟两次取时间之间过了 1 毫秒，30 秒就会变成 29999 毫秒
+  const now = Date.now();
+  const FixedDate = class extends Date {};
+  FixedDate.now = () => now;
   const clearTimer = (id) => { const i = timers.findIndex((t) => t.id === id); if (i >= 0) timers.splice(i, 1); };
   const module = { exports: {} };
   vm.runInNewContext(read('utils/api.js'), {
-    module, Date, Math, Promise, setTimeout: setTimer, clearTimeout: clearTimer, wx,
+    module, Date: FixedDate, Math, Promise, setTimeout: setTimer, clearTimeout: clearTimer, wx,
     require(name) {
       if (name === './config.js') return { apiBaseUrl: 'https://api.example.com', cloudEnv: '', cloudService: 'api' };
       if (name === '../mock/data.js' || name === './mockSearch.js' || name === './format.js') return {};
