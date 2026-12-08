@@ -1,4 +1,4 @@
-// 12/08 连线上服务器走查找到的三处"用不了"：搜索框粘贴长标题被服务端拒收、查名单超时后反复重发、
+// 12/08 走查找到的三处：搜索框粘贴长标题被服务端拒收、查名单的等待和重发规则（自建服务器）、
 // 导出记录名称和替代关系没带到结果页。依赖都用替身，不读 legal.js 或本机配置。
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -17,6 +17,8 @@ const event = (dataset) => ({ currentTarget: { dataset } });
 const plain = (value) => JSON.parse(JSON.stringify(value));
 const daywatch = { watchDay() {}, stopDay() {} };
 const params = (url) => Object.fromEntries(new URL(url, 'https://test.invalid').searchParams);
+// 先接住失败（换成返回错误），免得还没 await 就算"没处理的失败"；成功了反而算错
+const settle = (promise) => promise.then(() => { throw new Error('不该成功'); }, (err) => err);
 
 function load(file, deps = {}, globals = {}) {
   let def;
@@ -76,10 +78,14 @@ test('输入事件超过 50 个字（输入框的限制没拦住时）也只取�
   // 没超不返回，输入框照常
   assert.equal(page.onInput({ detail: { value: '高新技术企业' } }), undefined);
   assert.equal(page.data.q, '高新技术企业');
-  // 按字符截：第 50 个字是表情时不拆成半个
-  const emoji = `${'甲'.repeat(49)}😀😀`;
-  assert.equal(page.onInput({ detail: { value: emoji } }), `${'甲'.repeat(49)}😀`);
-  clearTimeout(page.inputTimer);
+  // 表情按输入框的算法算 2 个：放不下就整个不要，不拆成半个
+  assert.equal(page.onInput({ detail: { value: `${'甲'.repeat(48)}😀😀` } }), `${'甲'.repeat(48)}😀`);
+  assert.equal(page.onInput({ detail: { value: `${'甲'.repeat(49)}😀` } }), '甲'.repeat(49));
+  // 别处截出来的半个字去掉（否则搜索请求编码时报错、发不出去）
+  assert.equal(page.onInput({ detail: { value: `${'甲'.repeat(10)}\uD83D` } }), '甲'.repeat(10));
+  assert.equal(page.data.q, '甲'.repeat(10));
+  await new Promise((resolve) => setTimeout(resolve, 350)); await flush();
+  assert.equal(calls.at(-1).q, '甲'.repeat(10));
 });
 
 test('网址带进来的关键词（旧的转发、关注）超过 50 个字时只取前 50 个字去查', async () => {
@@ -136,24 +142,29 @@ function https() {
 test('查名单最多等 30 秒；到时没回就报"查询超时"，不再重发', async () => {
   const h = https();
   const result = h.api.lookup('某某科技有限公司');
+  const outcome = settle(result);
   await flush();
   assert.equal(h.requests.length, 1);
   assert.equal(h.requests[0].url, `https://api.example.com/api/v1/lists/lookup?q=${encodeURIComponent('某某科技有限公司')}`);
   assert.equal(h.requests[0].timeout, 30000);
   h.fire(30000);
-  await assert.rejects(result, (err) => err.message === '查询超时，请稍后再试' && err.timeout === true);
   await flush();
-  assert.equal(h.requests.length, 1);
+  // 先看有没有排上重发（排上了就直接失败，不去等一个不会结束的请求）
   assert.deepEqual(h.timers.map((t) => t.delay), []);
+  const err = await outcome;
+  assert.equal(err.message, '查询超时，请稍后再试');
+  assert.equal(err.timeout, true);
+  assert.equal(h.requests.length, 1);
 });
 
 test('查名单：微信自己报超时也不重发；没连上、网关 502 照旧重试', async () => {
   const h = https();
-  const first = h.api.lookup('某某科技有限公司');
+  const first = settle(h.api.lookup('某某科技有限公司'));
   await flush();
   h.requests[0].fail({ errMsg: 'request:fail timeout' });
-  await assert.rejects(first, (err) => err.message === '查询超时，请稍后再试');
   await flush();
+  assert.deepEqual(h.timers.map((t) => t.delay), []);
+  assert.equal((await first).message, '查询超时，请稍后再试');
   assert.equal(h.requests.length, 1);
 
   const second = h.api.lookup('某某科技有限公司');
@@ -196,85 +207,131 @@ test('别的读请求不变：照旧等 15 秒，超时按原来的规则重发'
 
 // ---- 导出记录：名称和替代关系带到结果页 ----
 
-function exporterWith(routes) {
+function exporterWith(routes, emitted = [], extra = {}) {
   const module = { exports: {} };
   vm.runInNewContext(read('utils/exporter.js'), {
     module, Date, Promise,
     require(name) {
-      if (name === './api.js') return { isLive: () => true };
+      if (name === './api.js') return extra.api || { isLive: () => true };
       if (name === './format.js') return format;
-      if (name === './exports.js') return {};
+      if (name === './exports.js') return extra.log || {};
       throw new Error(`未提供依赖 ${name}`);
     },
-    wx: { navigateTo: (o) => { routes.push(o.url); o.success(); }, showToast() {} },
+    wx: {
+      navigateTo: (o) => { routes.push(o.url); o.success({ eventChannel: { emit: (name, data) => emitted.push({ name, data }) } }); },
+      showToast() {}, showLoading() {}, hideLoading() {}, ...(extra.wx || {}),
+    },
   }, { filename: 'utils/exporter.js' });
   return module.exports;
 }
 
-test('previewDocs 把导出记录名称和要替代的记录编号带到结果页；没给就不带', async () => {
-  const routes = [];
-  const exporter = exporterWith(routes);
-  await exporter.previewDocs(['12', '34'], { label: '“高企” · 江苏 · 申报通知', replaces: 1765180800123, current: true });
-  assert.deepEqual(params(routes[0]), { ids: '12,34', current: '1', label: '“高企” · 江苏 · 申报通知', replaces: '1765180800123' });
+test('previewDocs 用页面间的事件通道把记录名称和要替代的编号交给结果页，不放进网址（网址会跟着"收藏"存走）', async () => {
+  const routes = []; const emitted = [];
+  const exporter = exporterWith(routes, emitted);
+  await exporter.previewDocs(['12', '34'], { label: '我的客户 · 某某科技', replaces: 1765180800123, current: true });
+  assert.deepEqual(params(routes[0]), { ids: '12,34', current: '1' });
+  assert.doesNotMatch(decodeURIComponent(routes[0]), /某某科技|1765180800123/);
+  assert.deepEqual(plain(emitted), [{ name: exporter.RECORD_EVENT, data: { label: '我的客户 · 某某科技', replaces: 1765180800123 } }]);
+  // 都没给就不发
   await exporter.previewDocs(['12']);
   assert.deepEqual(params(routes[1]), { ids: '12', current: '0' });
-  // 名称里的 %、&、= 原样带过去
-  await exporter.previewDocs(['12'], { label: '增长 20% & 以上=达标' });
-  assert.equal(params(routes[2]).label, '增长 20% & 以上=达标');
+  assert.equal(emitted.length, 1);
   // 编号不是正整数的不带
-  await exporter.previewDocs(['12'], { replaces: 'demo0' });
-  await exporter.previewDocs(['12'], { replaces: -1 });
-  assert.deepEqual([params(routes[3]), params(routes[4])], [{ ids: '12', current: '0' }, { ids: '12', current: '0' }]);
+  await exporter.previewDocs(['12'], { label: '截止', replaces: 'demo0' });
+  await exporter.previewDocs(['12'], { label: '截止', replaces: -1 });
+  assert.deepEqual(plain(emitted.slice(1).map((e) => e.data)), [{ label: '截止' }, { label: '截止' }]);
 });
 
-test('名称最多 80 个字（超了截短加"…"）；表情不拆成半个，别处截出来的半个去掉，不会让跳转报错', async () => {
-  const routes = [];
-  const exporter = exporterWith(routes);
+test('名称最多 80 个字（超了截短加"…"）；表情不拆成半个，别处截出来的半个去掉', async () => {
+  const routes = []; const emitted = [];
+  const exporter = exporterWith(routes, emitted);
+  const label = () => emitted.at(-1).data.label;
   await exporter.previewDocs(['1'], { label: '甲'.repeat(100) });
-  assert.equal(params(routes[0]).label, `${'甲'.repeat(79)}…`);
+  assert.equal(label(), `${'甲'.repeat(79)}…`);
   await exporter.previewDocs(['1'], { label: `${'乙'.repeat(78)}😀😀😀` });
-  assert.equal(params(routes[1]).label, `${'乙'.repeat(78)}😀…`);
+  assert.equal(label(), `${'乙'.repeat(78)}😀…`);
   // 正好 80 个字的不截
   await exporter.previewDocs(['1'], { label: `${'丁'.repeat(78)}😀😀` });
-  assert.equal(params(routes[2]).label, `${'丁'.repeat(78)}😀😀`);
+  assert.equal(label(), `${'丁'.repeat(78)}😀😀`);
   // 详情页按 UTF-16 截 30 个字，可能截出半个表情
   await exporter.previewDocs(['1'], { label: `${'丙'.repeat(29)}😀`.slice(0, 30) });
-  assert.equal(params(routes[3]).label, '丙'.repeat(29));
+  assert.equal(label(), '丙'.repeat(29));
 });
 
-function resultsPage(saved) {
+test('exportDocs：新记录替代给定的旧记录，存好后把新记录的编号告诉调用方', async () => {
+  const added = []; const saved = [];
+  const fs = { writeFile: (o) => o.success(), readdirSync: () => [], unlinkSync() {}, accessSync() {} };
+  const exporter = exporterWith([], [], {
+    api: { isLive: () => true, exportFile: () => Promise.resolve(new ArrayBuffer(4)) },
+    log: { add: (record, replaces) => { added.push({ record, replaces }); return true; } },
+    wx: { getFileSystemManager: () => fs, env: { USER_DATA_PATH: '/u' }, openDocument: (o) => o.success() },
+  });
+  assert.equal(await exporter.exportDocs(['12'], { format: 'xlsx', label: '我的客户 · 某某科技', replaces: 1765180800123, onSaved: (id) => saved.push(id) }), true);
+  assert.equal(added[0].replaces, 1765180800123);
+  assert.equal(added[0].record.label, '我的客户 · 某某科技');
+  assert.deepEqual(saved, [added[0].record.id]);
+  // 记录没存上就不说存好了
+  const failed = [];
+  const broken = exporterWith([], [], {
+    api: { isLive: () => true, exportFile: () => Promise.resolve(new ArrayBuffer(4)) },
+    log: { add: () => false },
+    wx: { getFileSystemManager: () => fs, env: { USER_DATA_PATH: '/u' }, openDocument: (o) => o.success() },
+  });
+  await broken.exportDocs(['12'], { format: 'xlsx', onSaved: (id) => failed.push(id) });
+  assert.deepEqual(failed, []);
+});
+
+function resultsPage(saved, nextId = () => undefined) {
   return load('pages/results/index.js', {
     '../../utils/api.js': { exportPreview: () => Promise.resolve({ kind: 'catalogue', title: '本次所选文件目录', revision: 'r1', total: 1, items: [] }) },
-    '../../utils/exporter.js': { exportDocs: (ids, opts) => { saved.push({ ids, opts }); return Promise.resolve(true); } },
+    '../../utils/exporter.js': {
+      RECORD_EVENT: 'exportRecord',
+      exportDocs: (ids, opts) => { saved.push({ ids, opts: { ...opts } }); const id = nextId(); if (id && opts.onSaved) opts.onSaved(id); return Promise.resolve(true); },
+    },
     '../../utils/format.js': format,
   }, { wx: {} });
 }
+// 结果页从打开它的页面收事件（getOpenerEventChannel）
+function openWith(page, info) {
+  const handlers = {};
+  page.getOpenerEventChannel = () => ({ on: (name, fn) => { handlers[name] = fn; } });
+  return (query) => { page.onLoad(query); if (info !== undefined) handlers.exportRecord(info); };
+}
 
-test('结果页保存：导出记录用带来的名称，从导出记录进来的替代那一条；没带名称时照旧用结果标题', async () => {
+test('结果页保存：导出记录用交过来的名称，替代交过来的那一条；再保存一次替代刚存的那条；没交就照旧用结果标题', async () => {
   const saved = [];
-  const page = resultsPage(saved);
-  page.onLoad({ ids: '12%2C34', current: '1', label: encodeURIComponent('“高企” · 江苏 · 申报通知'), replaces: '1765180800123' });
+  let n = 0;
+  const page = resultsPage(saved, () => { n += 1; return 1765180900000 + n; });
+  openWith(page, { label: '“高企” · 江苏 · 申报通知', replaces: 1765180800123 })({ ids: '12%2C34', current: '1' });
   await page.onShow();
   await page.save();
   assert.deepEqual(plain(saved[0].ids), ['12', '34']);
   assert.equal(saved[0].opts.label, '“高企” · 江苏 · 申报通知');
   assert.equal(saved[0].opts.replaces, 1765180800123);
   assert.equal(saved[0].opts.revision, 'r1');
+  // 看完文件回来再存一份：替代刚存的那条，不再多一条
+  await page.save();
+  assert.equal(saved[1].opts.replaces, 1765180900001);
 
   const other = resultsPage(saved);
-  other.onLoad({ ids: '56', current: '0' });
+  openWith(other)({ ids: '56', current: '0' });
   await other.onShow();
   await other.save();
-  assert.equal(saved[1].opts.label, '本次所选文件目录');
-  assert.equal(saved[1].opts.replaces, undefined);
+  assert.equal(saved[2].opts.label, '本次所选文件目录');
+  assert.equal(saved[2].opts.replaces, undefined);
 
-  // 编号不对的不替代；名称解不开的原样用
+  // 交过来的不对就不用；没有事件通道（旧基础库）也照常
   const odd = resultsPage(saved);
-  odd.onLoad({ ids: '56', label: '增长 20%', replaces: '12ab' });
+  openWith(odd, { label: 5, replaces: '12ab' })({ ids: '56' });
   await odd.onShow();
   await odd.save();
-  assert.equal(saved[2].opts.label, '增长 20%');
-  assert.equal(saved[2].opts.replaces, undefined);
+  assert.equal(saved[3].opts.label, '本次所选文件目录');
+  assert.equal(saved[3].opts.replaces, undefined);
+  const bare = resultsPage(saved);
+  bare.onLoad({ ids: '56' });
+  await bare.onShow();
+  await bare.save();
+  assert.equal(saved[4].opts.label, '本次所选文件目录');
 });
 
 test('导出记录页：查看、查看当前结果都带上这条记录的名称和编号', () => {

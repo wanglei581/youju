@@ -22,9 +22,19 @@ const {
 const decode = (value) => { try { return decodeURIComponent(value || ''); } catch (e) { return String(value || ''); } };
 // 关键词最多 50 个字，和服务端 /api/v1/search、保存关注的 q 上限一致（12/08 走查：粘贴整条长标题，服务端拒收，
 // 页面只说"输入内容不符合要求"）。输入框的 maxlength 用它；输入事件、网址带进来的（旧的转发、关注）也只取前 50 个字。
-// 按字符截（服务端也按字符数），不把表情拆成半个：半个字 encodeURIComponent 会报错
+// 按输入框的算法（表情算 2 个）截，也就不会超过服务端按字符数算的上限；不把表情拆成半个，别处截出来的半个去掉
+// （半个字 encodeURIComponent 会报错，搜索就发不出去）
 const Q_MAX = 50;
-const clip = (value) => Array.from(String(value || '')).slice(0, Q_MAX).join('');
+const HALF = /^[\uD800-\uDFFF]$/;
+function clip(value) {
+  let out = '';
+  for (const c of Array.from(String(value || ''))) {
+    if (HALF.test(c)) continue;
+    if (out.length + c.length > Q_MAX) break;
+    out += c;
+  }
+  return out;
+}
 
 const KIND_TABS = [
   { key: 'all', label: '全部' },
