@@ -1,5 +1,5 @@
 // 12/08 连线上走查的几处说法：搜索结果行两个数一样时只写份数；AI 结果"已核对"按实际核对到的项写、
-// 时间只写到分；去掉了摘录时的提示用大白话（后台的 warning 只当开关用）。依赖都用替身，不读本机配置。
+// 时间只写到分；去掉了摘录时把后台那句换成说清楚的话。依赖都用替身，不读本机配置。
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -48,8 +48,9 @@ test('"已核对"一栏的说明按实际核对到的项写：只有截止日期
   assert.equal(interpret.resultView({ verified: [DEADLINE] }).verifiedNote, '截止日期已对照原文核对。');
   assert.equal(interpret.resultView({ verified: [SUPPORT] }).verifiedNote, '支持方式已对照原文核对。');
   assert.equal(interpret.resultView({ verified: [SUPPORT, DEADLINE, DEADLINE] }).verifiedNote, '截止日期、支持方式已对照原文核对。');
-  // 不认识的核对项不硬套名字
-  assert.equal(interpret.resultView({ verified: [{ value: '核对值', quote: '核对原句' }] }).verifiedNote, '下面的内容已对照原文核对。');
+  // 有认不出的核对项（没写 type、以后加了别的 type）就用总的说法，不硬套名字、也不漏说
+  assert.equal(interpret.resultView({ verified: [{ value: '核对值', quote: '核对原句' }] }).verifiedNote, '这一栏的内容已对照原文核对。');
+  assert.equal(interpret.resultView({ verified: [DEADLINE, { type: '新类', value: '核对值', quote: '核对原句' }] }).verifiedNote, '这一栏的内容已对照原文核对。');
   // 条款对照用同一个说明
   assert.equal(clause.resultView({ rows: [], verified: [DEADLINE] }).verifiedNote, '截止日期已对照原文核对。');
 });
@@ -79,15 +80,26 @@ test('核对过的时间只写到分；没有时间、别的写法照原样', ()
   assert.equal(shown('下午五点'), '企业申报截止 2026-12-08 下午五点');
 });
 
-test('去掉了摘录时：后台的 warning 只当开关，显示"另有几句 AI 摘录和原文对不上或重复，已去掉。"；没有就不显示', () => {
-  const text = '另有几句 AI 摘录和原文对不上或重复，已去掉。';
-  assert.equal(interpret.resultView({ warning: '部分内容未通过校验' }).warning, text);
-  assert.equal(clause.resultView({ rows: [], warning: '部分内容未通过校验' }).warning, text);
-  assert.equal(interpret.resultView({ warning: null }).warning, '');
-  assert.equal(interpret.resultView({}).warning, '');
+test('去掉了摘录时：后台那句"部分内容未通过校验"换成说清楚的话、写去掉了几句；后台别的提示照原样；整份拒答时不显示', () => {
+  const said = (result) => interpret.resultView(result).warning;
+  const text = (count) => `另有${count}句 AI 摘录没能和原文逐字对上或重复，已去掉。`;
+  assert.equal(said({ warning: '部分内容未通过校验', dropped: 3 }), text(' 3 '));
+  assert.equal(said({ warning: '部分内容未通过校验', dropped: 1 }), text(' 1 '));
+  assert.equal(said({ warning: ' 部分内容未通过校验 ', dropped: 2 }), text(' 2 '));
+  // 条数没给或不对时不写数
+  for (const dropped of [undefined, null, 0, -1, 1.5, '3']) assert.equal(said({ warning: '部分内容未通过校验', dropped }), text('几'), String(dropped));
+  // 后台别的提示照原样显示
+  assert.equal(said({ warning: '别的提示原文' }), '别的提示原文');
+  // 没有提示、只有空白、不是文字：不显示
+  for (const warning of [null, undefined, '', '  ', 1, {}]) assert.equal(said({ warning }), '', String(warning));
+  // 整份拒答（一条有效摘录都没有）时页面已经说了，不再显示
+  assert.equal(said({ warning: '部分内容未通过校验', dropped: 5, refusal: '拒答原文' }), '');
+  assert.equal(clause.resultView({ rows: [], warning: '部分内容未通过校验', dropped: 2 }).warning, text(' 2 '));
   for (const [file, view] of [['pages/advisor-interpret/index.wxml', interpret], ['pages/advisor-clause/index.wxml', clause]]) {
-    const output = html.render(piece(file, WARNING_CARD), { result: view.resultView({ rows: [], items: [], warning: '部分内容未通过校验' }) });
-    assert.ok(output.includes(text), file);
+    const output = html.render(piece(file, WARNING_CARD), { result: view.resultView({ rows: [], items: [], warning: '部分内容未通过校验', dropped: 2 }) });
+    assert.ok(output.includes(text(' 2 ')), file);
     assert.ok(!output.includes('部分内容未通过校验'), file);
+    const refused = html.render(piece(file, WARNING_CARD), { result: view.resultView({ rows: [], items: [], warning: '部分内容未通过校验', dropped: 5, refusal: '拒答原文' }) });
+    assert.ok(!refused.includes('已去掉') && !refused.includes('部分内容未通过校验'), file);
   }
 });
