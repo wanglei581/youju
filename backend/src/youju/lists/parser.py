@@ -81,6 +81,11 @@ _SECOND_ENDINGS = tuple(
 # 词后面加"名单"的（"建设单位名单"）也算，但这一行要有两种以上的字：只有一格（或合并成一格）的
 # "2026年建设单位名单"是表格的标题，下面的列不一定是这些单位
 _SECOND_LIST_ENDINGS = tuple(f"{term}名单" for term in _NAME_HEADERS_MORE)
+# 第二遍：合在一起的名称列表头（"项目及承担单位""平台和依托单位名称"）——前一段、"及""和""与"、
+# 第二遍的词（_SECOND_ENDINGS），见 _combined_unit
+_COMBINED_HEADER = re.compile(
+    "(.+?)(?:及其|及|和|与)(" + "|".join(map(re.escape, _SECOND_ENDINGS)) + ")"
+)
 # 第二遍：整格是这些字、又没有第二遍名称列的行，也是别的表的表头（个人名单、专家名单、推荐汇总表
 # 等）；以"姓名"结尾的格（"专家姓名""负责人姓名"）也算（_foreign_word）。类别一列也可能整格写着
 # "推荐单位""主管部门"，所以当前表头下的数据行（_data_row）不算
@@ -456,33 +461,51 @@ def _name(cells: list[str], indices: tuple[int, int | None, int | None, int | No
 
 
 def _header_second_row(
-    headers: list[str],
-    current: list[str],
-    indices: tuple[int, int | None, int | None, int | None],
+    current: list[str], indices: tuple[int, int | None, int | None, int | None]
 ) -> bool:
-    """第二遍：紧跟在当前表头 headers 下面的这一行（像表头）是两行的表头的第二行——名称列上空着
-    （"项目负责人"下面分"姓名""职称"），或只写着"名称""中文名称"这种只说名称的字（_NAME_SUBHEADERS；
-    去掉括号里的说明和前后的标记，"/"分开的有一段是就算："承担单位"跨两列，下面分"名称""地址"）；
-    这一行里"姓名""职称"这类别的表才有的格（_foreign_word）都在第一行"负责人""联系人"这类说人的格
-    下面（_person_group）。别的表头字不算：个人名单里的"所在单位""毕业院校"，说项目的"项目名称"
-    （agy 审阅 12/08 第十三、十四轮）；"专家姓名|学校名称|职称"是个人名单的表头，"专家姓名"上面不是
-    说人的格（12/08 第十五轮自查）。current 是规范化以后的各格（normalize_name）。"""
+    """第二遍：紧跟在当前表头下面的这一行（像表头）是两行的表头的第二行——名称列上空着（"项目负责人"
+    下面分"姓名""职称"），或只写着"名称""中文名称"这种只说名称的字（_NAME_SUBHEADERS；去掉括号里的
+    说明和前后的标记，"/"分开的有一段是就算："承担单位"跨两列，下面分"名称""地址"）。别的表头字
+    不算：个人名单里的"所在单位""毕业院校"，说项目的"项目名称"（agy 审阅 12/08 第十三、十四轮）。
+    current 是规范化以后的各格（normalize_name）。"""
     name = current[indices[0]] if indices[0] < len(current) else ""
-    return (
-        not name
-        or any(
-            _trim_marks(part) in _NAME_SUBHEADERS for part in _HEADER_NOTE.sub("", name).split("/")
-        )
-    ) and all(_person_group(headers, i) for i, cell in enumerate(current) if _foreign_word(cell))
+    return not name or any(
+        _trim_marks(part) in _NAME_SUBHEADERS for part in _HEADER_NOTE.sub("", name).split("/")
+    )
 
 
-def _person_group(headers: list[str], column: int) -> bool:
-    """第二遍：表头第一行里 column 这一列上面是"负责人""联系人"这类说人的格（_PERSON_HEADERS）。合并
-    的格字只在第一格，往左找第一个有字的格。"""
-    for cell in reversed(headers[: column + 1]):
-        if cell:
-            return any(term in cell for term in _PERSON_HEADERS)
-    return False
+def _under_groups(headers: list[str], current: list[str], name_i: int) -> bool:
+    """第二遍：这一行（紧跟在当前表头 headers 下面）是分在第一行合并的格下面的第二行表头：有字的格都
+    在第一行一格跨两列以上的格下面（_group），"姓名""职称"这类格（_foreign_word）不和名称列 name_i
+    在同一组下面（"负责人""法人代表""推荐信息"跨两列、下面分"姓名""电话"）。紧跟着的另一张表的
+    表头不算："一、|项目承担单位|"下面的"专家姓名|学校名称|职称"（"专家姓名"上面的"一、"没合并；
+    12/08 第十五轮自查），"承担单位"或标题一格跨满整张表、下面"名称|姓名|职称"（"姓名"和名称列
+    同一组）。agy 审阅 12/08 第十六轮：原来只认"负责人""联系人"这类说人的格太死；合规审阅第十三轮：
+    "项目主持人""首席专家"下面分的也要认。"""
+    name_group = _group(headers, name_i)
+    for column, cell in enumerate(current):
+        if not cell:
+            continue
+        group = _group(headers, column)
+        if group is None or (_foreign_word(cell) and group == name_group):
+            return False
+    return True
+
+
+def _group(headers: list[str], column: int) -> int | None:
+    """第二遍：表头第一行里 column 这一列在哪一格合并的格下面——那一格最左边的列号；不在跨两列以上的
+    格下面的是 None。往左找第一个有字的格（xlsx、PDF 和展开了的网页表格合并的格字只在最左边一格，
+    pdfplumber 按线认表时字写在合并的格中间也一样），Word 里合并的格每格都是这几个字、几格算一格；
+    这一格右边一格空着、字一样或已经到行尾（xlsx 截掉了行尾的空格）才算跨两列以上。"""
+    start = min(column, len(headers) - 1)
+    while start >= 0 and not headers[start]:
+        start -= 1
+    while start > 0 and headers[start - 1] == headers[start]:
+        start -= 1
+    if start < 0:
+        return None
+    after = headers[start + 1] if start + 1 < len(headers) else ""
+    return start if not after or after == headers[start] else None
 
 
 def _trim_marks(text: str) -> str:
@@ -494,19 +517,40 @@ def _trim_marks(text: str) -> str:
 
 
 def _unit_column(headers: list[str], current: list[str], name_i: int) -> int | None:
-    """第二遍：表头第一行的名称列是"项目及承担单位""平台及依托单位"这种合在一起的表头，下面的行
-    （两行表头的第二行）在它合并的格下面（名称列右边，到这一列为止第一行空着或者和名称列一样——Word
-    里合并的格每格都是这几个字）分出的、第一行名称列以它结尾的一列（"承担单位""依托单位"）：这一列
-    才是名称列（agy 审阅 12/08 第十四、十五轮）。没有的是 None。"牵头单位"跨两列、下面分"名称"
-    "地址"的，后面另一组下面的"建设单位"不是。"""
-    title = _bare_header(headers[name_i])
+    """第二遍：表头第一行的名称列是"项目及承担单位""平台及依托单位"这种合在一起的表头
+    （_combined_unit），紧跟着的第二行在它合并的格下面（名称列右边，到这一列为止第一行空着或者和名称
+    列一样——Word 里合并的格每格都是这几个字）分出说单位的那一列（"承担单位""承担单位名称"，
+    _name_core 和第一行后一段的一样）：这一列才是名称列（agy 审阅 12/08 第十四到十六轮）。没有的是
+    None。"牵头单位""承担单位名称"不是合在一起的，下面的"名称""名称(英)""建设单位"不换；"项目及
+    承担单位"合并的格以外、另一组下面的"承担单位"也不是。"""
+    unit = _combined_unit(headers[name_i])
+    if unit is None:
+        return None
     for column in range(name_i + 1, len(current)):
         if any(cell and cell != headers[name_i] for cell in headers[name_i + 1 : column + 1]):
             return None
-        unit = _bare_header(current[column])
-        if unit and title.endswith(unit):
+        if _name_core(current[column]) == unit:
             return column
     return None
+
+
+def _combined_unit(title: str) -> str | None:
+    """第二遍：名称列表头 title 是"项目及承担单位""平台和依托单位名称"这种合在一起的
+    （_COMBINED_HEADER：去掉括号里的说明，"/"分开的每一段去掉前后的标记以后，前一段用"及""和""与"
+    连着第二遍的词）：后面这段的 _name_core（"承担单位""依托单位"）。前一段本身是第二遍的词的
+    （"牵头单位及建设单位"，两段都是单位，下面第一列就是牵头单位）、没有连接字的（"承担单位名称"
+    "牵头单位/参与单位"）是 None。"""
+    for part in _HEADER_NOTE.sub("", title).split("/"):
+        match = _COMBINED_HEADER.fullmatch(_trim_marks(part))
+        if match is not None and _second_header_index([match[1]]) is None:
+            return _name_core(match[2])
+    return None
+
+
+def _name_core(cell: str) -> str:
+    """表头格去掉括号里的说明、前后的标记和末尾的"名称""全称"：\"承担单位（全称）\"\"*承担单位名称\"
+    都是"承担单位"，只写着"名称"的是空的。"""
+    return _trim_marks(_HEADER_NOTE.sub("", cell)).removesuffix("名称").removesuffix("全称")
 
 
 def _numbered(cells: list[str], column: int | None) -> bool:
@@ -639,27 +683,32 @@ def _rule_entries(
     没有第二遍名称列、带"序号"格的行是别的表的表头（个人名单、推荐汇总表等，第一张表也一样），
     后面先不读（stopped）；带"姓名""所在单位""专家姓名"这类格（_foreign_word）的也是，当前表头下
     的数据行（_data_row，类别一列写着"主管部门"）和紧跟在当前表头下面的两行表头的第二行
-    （_header_second_row："项目负责人"下面分"姓名""职称"，"承担单位"下面分"名称""地址"；网页表格
-    合并的格先展开了，见 _expanded_rows）除外。
+    （_header_second_row、_under_groups：有字的格都在第一行合并的格下面，"项目负责人"下面分"姓名"
+    "职称"，"承担单位"下面分"名称""地址"；网页表格合并的格先展开了，见 _expanded_rows）除外。
     别的像表头的行：
-    - 和当前表头一模一样（分页、分批的表重复的表头）：照旧按它读；
+    - 和当前表头一模一样（分页、分批的表重复的表头）：照旧按当前的各列读（换过的名称列、用第一行的
+      序号等列都不变）；
     - 只有一格有字、前面空着（_fragment，上一页没完的一行）：不是表头。紧跟在让后面先不读的那行
       表头下面的（两行的表头，第二行只有一格）、还没有表头时下面几行在它这一列上有机构名称的
-      （序号一列没写表头的两列表）除外；
+      （序号一列没写表头的两列表）、紧跟在"项目及承担单位"这种合在一起的表头下面只写着"承担单位"
+      的（_unit_column，"项目"那格空着）除外；
     - 先不读的时候：那张表序号列上是数字的是它的数据行；不是的、下面几行在它的名称列上有机构
       名称（_supported）的当新表头，接着读（两行的表头——紧跟在第一行下面的，没写的序号、信用代码、
       地区列用第一行的再看、再读，_inherit；个人名单后面接着的名单）；
     - 正在读的时候：当前表头下的数据行（_data_row）、分节行（_section_row："一、参赛企业"，合并成
       一格的也是）和带"序号"的表头紧跟着的两行表头的第二行（_header_second_row，名称列上空着或只写
       着"名称"："联合体成员"下面分"建设单位""运营单位"）不当新表头；第一行名称列是"项目及承担单位"
-      这种合在一起的、这一行在它下面分出"承担单位"一列的（_unit_column），按这一列当新表头；名称列
+      这种合在一起的、紧跟着的这一行在它下面分出"承担单位"一列的（_unit_column），按这一列当新表头
+      （下面几行这一列上要有机构名称；只有这一格有字的也不当分节行）；名称列
       和当前一样的当新表头（读的还是这一列）；下面几行在它的名称列上有机构名称的当新表头（紧跟在
-      当前表头下面的，没写的序号、信用代码、地区列用当前表头的再看、再读，_inherit）；没有的不当
+      当前表头下面、自己不带"序号"格的，没写的序号、信用代码、地区列用当前表头的再看、再读，
+      _inherit）；没有的不当
       表头——这张表里已经读出企业的照旧往下读（多半是类别一列恰好写着第二遍词的数据行），还没读出的
       （新表的开头）原来的名称列上有字、或者原来的名称列上是"配合单位""合作企业""项目名称"这种
       表头字（_header_word）的，分不清或就是另一张表，后面先不读（读错列会把别的名称记成上榜）。
     还没有表头时，像表头的行（只剩一格的除外）就当表头。机构名称在第二遍不收"国有企业"这类泛称
-    （_org_name）。
+    （_org_name）；名称列是"项目及承担单位"这种合在一起的表头、下面没分出"承担单位"一列的不读
+    （_combined_unit：分不清写的是项目还是单位）。
     starts：几张表连在一起读时（PDF 各页的表）每张表第一行的行号，到了就重新算"读出过企业"：
     后面一张表换了表头（前面可能还有空行、标题行）时按新表头读，没有表头的续页接着用前面的表头。
     抽出来的名称本身像第二遍的表头（"参赛企业"，多页表格每页重复的表头）或是泛称的不要。"""
@@ -684,8 +733,9 @@ def _rule_entries(
         if any(cells):
             last_filled = number
         # 第二遍：两行的表头的第一行的各列——这一行紧跟在让后面先不读的那行（先不读时）或当前表头
-        # 下面，当新表头时没写的列用那一行的（_restart_columns）
-        if not second:
+        # 下面，当新表头时没写的列用那一行的（_restart_columns）。自己带"序号"格的是完整的表头，几张
+        # 表连在一起读时新一张表的第一行接的是别的表，都不用（agy 审阅 12/08 第十六轮）
+        if not second or number in starts or _sequence_header(current):
             first = None
         elif stopped:
             first = stop_columns if previous == stop_row else None
@@ -695,6 +745,12 @@ def _rule_entries(
             name_index = _header_index(current, _NAME_HEADERS, _NAME_HEADERS_EXACT)
         else:
             name_index = _second_header_index(current)
+            if name_index is not None and headers is not None and _same_header(current, headers):
+                # 和当前表头一模一样（分页、分批的表重复的表头）：照旧按当前的各列读——换过的名称列
+                # （_unit_column）、用第一行的序号等列（_inherit）都不变
+                header_row = number
+                found = stopped = False
+                continue
             if name_index is None:
                 if _sequence_header(current) or (
                     _foreign_header(current)
@@ -703,7 +759,8 @@ def _rule_entries(
                     and not (
                         indices is not None
                         and previous == header_row
-                        and _header_second_row(headers or [], current, indices)
+                        and _header_second_row(current, indices)
+                        and _under_groups(headers or [], current, indices[0])
                     )
                 ):
                     # 别的表的表头：后面先不读，不能接着用前面的表头读
@@ -711,16 +768,26 @@ def _rule_entries(
                     stop_sequence = _sequence_column(current)
                     stop_row = number
                     stop_columns = _columns(current, 0)
-            elif not _sequence_header(current) and not (
-                headers is not None and _same_header(current, headers)
-            ):
+            elif not _sequence_header(current):
                 following = rows[number + 1 : number + 1 + _SUPPORT_ROWS * 4]
-                if _fragment(cells) and not (
-                    (stopped and previous == stop_row)
-                    or (
-                        indices is None
-                        and not stopped
-                        and _supported(following, _columns(current, name_index))
+                # 第一行名称列是"项目及承担单位"这种合在一起的表头、紧跟着的这一行在它合并的格下面
+                # 分出"承担单位"一列的，按这一列当新表头（这一行只有这一格有字的也是，不当残行、
+                # 分节行）
+                unit = (
+                    _unit_column(headers or [], current, indices[0])
+                    if indices is not None and previous == header_row
+                    else None
+                )
+                if (
+                    unit is None
+                    and _fragment(cells)
+                    and not (
+                        (stopped and previous == stop_row)
+                        or (
+                            indices is None
+                            and not stopped
+                            and _supported(following, _columns(current, name_index))
+                        )
                     )
                 ):
                     name_index = None
@@ -731,19 +798,16 @@ def _rule_entries(
                     if _numbered(cells, stop_sequence) or not _supported(following, columns):
                         name_index = None
                 elif indices is not None:
-                    # 第一行名称列是"项目及承担单位"这种合在一起的表头、这一行在它合并的格下面分出
-                    # "承担单位"一列的，按这一列当新表头
-                    unit = _unit_column(headers or [], current, indices[0])
                     if unit is not None:
                         name_index = unit
                     if (
                         _data_row(cells, indices)
-                        or _section_row(current, indices, following)
+                        or (unit is None and _section_row(current, indices, following))
                         or (
                             unit is None
                             and previous == header_row
                             and _sequence_header(headers or [])
-                            and _header_second_row(headers or [], current, indices)
+                            and _header_second_row(current, indices)
                         )
                     ):
                         name_index = None
@@ -769,6 +833,10 @@ def _rule_entries(
             continue
         name_i, code_i, region_i, sequence_i = indices
         if name_i >= len(cells):
+            continue
+        if second and _combined_unit(headers[name_i]) is not None:
+            # "项目及承担单位"这种合在一起的表头下面没分出"承担单位"一列（只有一行表头，或第二行只
+            # 写着"名称""单位"）：分不清这一列写的是项目还是单位，不读
             continue
         raw_name = cells[name_i].strip()
         code = (
