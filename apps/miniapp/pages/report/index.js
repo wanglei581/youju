@@ -465,5 +465,10 @@ Page({
     if (this.data.dept) params.push(`depts=${encodeURIComponent(this.data.dept)}`);
     wx.navigateTo({ url: `/pages/search/index?${params.join('&')}` });
   },
-  exportOne(e) { previewDocs([e.currentTarget.dataset.id], { label: '截止' }); },
+  // 导出记录用这份文件的标题（和详情页一样，超过 30 个字截短）；没有标题时写"截止"
+  exportOne(e) {
+    const { id, title } = e.currentTarget.dataset;
+    const chars = Array.from(String(title || ''));
+    previewDocs([id], { label: chars.length ? (chars.length > 30 ? `${chars.slice(0, 30).join('')}…` : chars.join('')) : '截止' });
+  },
 });

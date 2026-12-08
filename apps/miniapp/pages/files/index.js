@@ -52,7 +52,8 @@ Page({
     const r = this.record(e);
     if (!r) { wx.showToast({ title: '演示数据，导出后可以打开', icon: 'none' }); return; }
     if (r.source === 'advisor') { wx.navigateTo({ url: `/pages/results/index?mode=advisor&taskId=${encodeURIComponent(r.taskId)}` }); return; }
-    if (Array.isArray(r.ids)) { previewDocs(r.ids, { current: true }); return; }
+    // 名称照旧；在结果页再保存时，新记录替代这一条
+    if (Array.isArray(r.ids)) { previewDocs(r.ids, { current: true, label: r.label, replaces: r.id }); return; }
     wx.showToast({ title: '旧记录缺少来源编号，请重新查询', icon: 'none' });
   },
 
@@ -82,8 +83,8 @@ Page({
       wx.navigateTo({ url: `/pages/results/index?mode=advisor&taskId=${encodeURIComponent(r.taskId)}` });
       return;
     }
-    // 新文件和记录存好后，新记录替代这一条（打开失败也替代）
-    previewDocs(r.ids, { current: true }).then(() => this.load());
+    // 在结果页保存后，新文件和记录替代这一条（打开失败也替代）；名称照旧
+    previewDocs(r.ids, { current: true, label: r.label, replaces: r.id }).then(() => this.load());
   },
 
   clearAll() {

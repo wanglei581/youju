@@ -130,13 +130,26 @@ function exportDocs(ids, options) {
   });
 }
 
+// 导出记录名称最多 80 个字。按字符截，不把表情等拆成半个；别处截出来的半个也去掉（encodeURIComponent 遇到会报错）
+const LABEL_MAX = 80;
+const HALF = /^[\uD800-\uDFFF]$/;
+function shortLabel(value) {
+  const chars = Array.from(String(value || '').trim()).filter((c) => !HALF.test(c));
+  return chars.length > LABEL_MAX ? `${chars.slice(0, LABEL_MAX - 1).join('')}…` : chars.join('');
+}
+
 // 目录结果先在小程序内查看；文件保存由结果页另行选择。
+// options.label：结果页保存时导出记录里的名称；options.replaces：从导出记录打开时那条记录的编号，结果页保存后
+// 新记录替代它，不再多出一条（12/08 走查：两项原来都没带到结果页，记录全叫"本次所选文件目录"，查看一次多一条）
 function previewDocs(ids, options = {}) {
   if (!Array.isArray(ids) || !ids.length || ids.length > MAX) {
     wx.showToast({ title: `请选择 1 至 ${MAX} 份文件`, icon: 'none' }); return Promise.resolve(false);
   }
+  const label = shortLabel(options.label);
+  const extra = (label ? `&label=${encodeURIComponent(label)}` : '')
+    + (Number.isSafeInteger(options.replaces) && options.replaces > 0 ? `&replaces=${options.replaces}` : '');
   return new Promise((resolve) => wx.navigateTo({
-    url: `/pages/results/index?ids=${encodeURIComponent(ids.map(String).join(','))}&current=${options.current ? '1' : '0'}`,
+    url: `/pages/results/index?ids=${encodeURIComponent(ids.map(String).join(','))}&current=${options.current ? '1' : '0'}${extra}`,
     success: () => resolve(true), fail: () => { wx.showToast({ title: '结果页未打开，请重试', icon: 'none' }); resolve(false); },
   }));
 

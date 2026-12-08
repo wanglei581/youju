@@ -66,6 +66,12 @@ Page({
     try { value = decodeURIComponent(value); } catch (e) { value = ''; }
     this.ids = value.split(',').filter(Boolean);
     this.taskId = String(q.taskId || '');
+    // 保存时导出记录用的名称、要替代的旧记录编号（exporter.previewDocs 带来）；名称解不开就原样用，只是显示的字
+    let label = String(q.label || '');
+    try { label = decodeURIComponent(label); } catch (e) { /* 原样用 */ }
+    this.label = label.trim();
+    const replaces = Number(q.replaces);
+    this.replaces = /^\d{1,16}$/.test(String(q.replaces || '')) && Number.isSafeInteger(replaces) ? replaces : undefined;
     this.setData({ current: q.current === '1', advisor: q.mode === 'advisor' });
   },
   onShow() { this.visible = true; return this.restart(); },
@@ -127,7 +133,7 @@ Page({
     const stale = () => { if (this.visible && seq === this.seq) this.setData({ result: null, error: '内容已更新，请重新查看结果后保存。', changed: true }); };
     const job = this.data.advisor ? require('../../utils/data-tools.js').openResult(this.taskId, {
       task: { kind: result.kind, rowCount: result.rowCount }, current: () => this.visible && seq === this.seq,
-    }) : exportDocs(this.ids, { revision: result.revision, label: result.title, onStale: stale, current: () => this.visible && seq === this.seq });
+    }) : exportDocs(this.ids, { revision: result.revision, label: this.label || result.title, replaces: this.replaces, onStale: stale, current: () => this.visible && seq === this.seq });
     return job.catch((err) => { if (this.visible && seq === this.seq && !err.cancelled) this.setData({ error: err.message }); })
       .then(() => { if (this.visible && seq === this.seq) this.setData({ saving: false }); });
   },
