@@ -25,13 +25,22 @@ from youju.models import (
     Source,
 )
 
+_EXPORT_NOW = datetime(2026, 10, 12, 9, 0, tzinfo=exports.TZ)
+
+
+class _FrozenDateTime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return _EXPORT_NOW.astimezone(tz) if tz else _EXPORT_NOW.replace(tzinfo=None)
+
 
 @pytest.fixture
-def client(session_factory):
+def client(session_factory, monkeypatch):
     def override():
         with session_factory() as session:
             yield session
 
+    monkeypatch.setattr(exports, "datetime", _FrozenDateTime)
     app.dependency_overrides[get_session] = override
     yield TestClient(app)
     app.dependency_overrides.clear()
@@ -591,9 +600,9 @@ def test_excerpt_export_marks_machine_excerpts(client, session, docs, monkeypatc
         assert row["日期角色"] == "企业申报截止（原文摘录）"
         assert row["未核项"] == "截止日期（以原文为准）、支持方式"
         assert row["截止原文句子"] == quote
-        assert "原文摘录" in notice and "未经人工核对" in notice
+        assert "原文摘录" in notice and "未经核对" in notice
         assert "原文摘录的“日期角色”也标有“（原文摘录）”" in notice
-        assert "“日期角色”是人工核对时确认的截止类型" not in notice
+        assert "“日期角色”是核对时确认的截止类型" not in notice
         assert "“截止日期（以原文为准）”列" in notice
     row, notice = sheet(json=body)
     assert row["截止原文句子"] is None and "2026-10-25" not in str(row["截止日期（以原文为准）"])

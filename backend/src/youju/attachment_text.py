@@ -220,8 +220,17 @@ _ID_CELL = re.compile(
 )
 _PHONE_CELL = re.compile(
     r"^[*＊]?\s*(?:[\u4e00-\u9fff]\s*){0,6}"
-    r"(?:手\s*机(?:\s*号(?:\s*码)?)?|电\s*话(?:\s*号(?:\s*码)?)?|联\s*系\s*方\s*式)"
+    r"(?:手\s*机(?:\s*号(?:\s*码)?)?|电\s*话(?:\s*号(?:\s*码)?)?|联\s*系\s*方\s*式"
+    r"|联\s*系\s*人|联\s*络\s*人|经\s*办\s*人|负\s*责\s*人)"
     r"(?:\s*[/／、]\s*(?:手\s*机|电\s*话)(?:\s*号(?:\s*码)?)?)?"
+    r"(?:\s*[(（][^()（）]{1,12}[)）])?\s*[*＊]?[\s:：]*$"
+)
+_NON_QQ_NUMERIC = re.compile(
+    r"金额|经费|资金|元|数|量|额|投资|面积|产值|收入|利润|编号|代码|序号|邮编|日期|时间|年|邮箱|邮件"
+)
+_QQ_CELL = re.compile(
+    r"^[*＊]?\s*(?:[\u4e00-\u9fff]\s*){0,6}"
+    r"(?:QQ|ＱＱ|qq)(?:\s*群)?(?:\s*号(?:\s*码)?)?"
     r"(?:\s*[(（][^()（）]{1,12}[)）])?\s*[*＊]?[\s:：]*$"
 )
 # 没写标签的号码：一整串数字（两边都不是数字）要能整个分成几段，每段是常见分法的身份证号、手机号、
@@ -243,6 +252,10 @@ _AMOUNT_BEFORE = re.compile(
 # 邮箱先遮掉，免得邮箱里的数字被当成号码。用正文规则同一个写法（只认英文字母、数字和 ._%+- 组成的
 # 地址；10/20 以前正文规则用 \w，汉字也算，"于7月2日前发送至abc@163.com"整段变成"[邮箱已脱敏]"）
 _EMAIL = body_rules._EMAIL
+# 手机号当邮箱名的（"1381234…＠qq.com"）先遮成手机号，再认邮箱：和正文规则（先遮手机号）一样，
+# 同一行的姓名才按电话行遮。以前先认邮箱，手机号被当成邮箱名吞掉，姓名跟着露出来（11/18 独立
+# Claude 第六轮）；页面上、交给模型时"[手机号已脱敏]＠qq.com"再并成邮箱
+_MOBILE_AS_EMAIL_NAME = re.compile(r"(?<![A-Za-z0-9._%+-])1[3-9]\d{9}(?=[ \u3000]?[@＠])")
 # 小数："13812345678.50""0.5"（前后都不是数字、小数点）
 _DECIMAL = re.compile(r"((?<![\d.])\d+\.\d+(?![\d.]))")
 
@@ -255,12 +268,16 @@ def _account_cell(text: str, *, types: bool = False) -> bool:
 
 
 def _cell_label(text: str, *, types: bool = False) -> str | None:
-    """表格里这一格是不是标签：账号（_account_cell）、身份证号、手机（_ID_CELL、_PHONE_CELL）。"""
+    """表格里这一格是不是标签：账号（_account_cell）、身份证号、手机、QQ（_ID_CELL、_PHONE_CELL、_QQ_CELL）。"""
     if _account_cell(text, types=types):
         return "account"
     if _ID_CELL.match(text):
         return "id"
-    return "phone" if _PHONE_CELL.match(text) else None
+    if _PHONE_CELL.match(text):
+        return "phone"
+    if _QQ_CELL.match(text) and not _NON_QQ_NUMERIC.search("".join(text.split())):
+        return "qq"
+    return None
 
 
 def _is_card(values: list[str]) -> bool:
@@ -324,6 +341,13 @@ def _labeled_label(values: list[str], label: str) -> str | None:
         return None
     if label == "phone":
         return "[手机号已脱敏]" if _MOBILE.fullmatch(digits) else None
+    if label == "qq":
+        ok = (
+            5 <= len(digits) <= 11
+            and digits[0] != "0"
+            and not (len(digits) == 8 and _DATE.fullmatch(digits))
+        )
+        return "[QQ号已脱敏]" if ok else None
     # 账号：10–30 位
     return "[银行账号已脱敏]" if 10 <= len(digits) <= 30 else None
 
@@ -444,7 +468,7 @@ def _number_spans(plain: str, column: str | None) -> list[tuple[int, int, str]]:
         after_word = bool(_AMOUNT_BEFORE.search(before))
         after_unit = unit in ("元", "万", "亿")
         amount = after_word or after_unit
-        parts = _split(plain, groups, values, label, amount)
+        parts = _split(plain, groups, values, None if (label == "qq" and amount) else label, amount)
         parts += _ids_left(values, {k for i, j, _ in parts for k in range(i, j)})
         spans += [(groups[i][0], groups[j - 1][1], name) for i, j, name in parts]
         if amount:
@@ -516,10 +540,16 @@ def mask(text: str, *, column: str | None = None) -> str:
        "联 系 人："后面的 2–8 个汉字，会把单位名当姓名遮掉（"联系人：省科技厅高新处 张三"），
        10/20 去掉，交给正文规则。
     全角数字先按半角找（一个字换一个字，位置不变）。"""
-    text = _EMAIL.sub("[邮箱已脱敏]", text).replace("\x01", "").replace("\x02", "")
+    text = _MOBILE_AS_EMAIL_NAME.sub("[手机号已脱敏]", text)
+    # 用户名是一串数字的邮箱先换成号码的临时标记（body_rules._email_mark），下面遮姓名时当号码看
+    text = _EMAIL.sub(body_rules._email_mark, text).replace("\x01", "").replace("\x02", "")
     text = _replace(text, _number_spans(text.translate(_HALF), column))
     pieces = _KEEP.split(text)  # 单数位是金额
-    return "".join(p if i % 2 else _body(p) for i, p in enumerate(pieces))
+    text = "".join(p if i % 2 else _body(p) for i, p in enumerate(pieces))
+    # 没交给正文规则的那几截（金额）里本来不会有临时标记，保险起见都换回正常的标记
+    for temp, mark in body_rules._TEMP_MARKS:
+        text = text.replace(temp, mark)
+    return text
 
 
 def _body(text: str) -> str:
