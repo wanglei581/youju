@@ -403,9 +403,10 @@ def _class_xpath(name: str) -> str:
 
 # 只用来取正文的网站正文区（12/08 线上正文夹着"字号""浏览次数""分享到""首页 >""打印本页"
 # "上一篇/下一篇"的 9 个网站，每个网站抽 30 页左右核过）。和上面的不同：找发文机关、文号、发布日期
-# 仍按不用这些规则时选的正文区（_body_node 的 text=False），结果和以前一样——正文区收窄以后，标题
-# 落到"正文前面的字"里，标题里提到的别的文件的文号（"关于废止……〔2021〕38号……的通知"）会被当成
-# 这份文件的文号。网站改版、页面上找不到这里写的元素（或不到 20 字）时，照旧走原来的规则。
+# 仍按原来的正文区（_body_node），结果和以前一样——正文区收窄以后，标题落到"正文前面的字"里，
+# 标题里提到的别的文件的文号（"关于废止……〔2021〕38号……的通知"）会被当成这份文件的文号。
+# 网站改版、页面上找不到这里写的元素（或不到 20 字）、或者框里取出来的算不上正文（只有一张图片
+# 这类）时，照旧用原来的正文区（_text_node）。
 _SITE_TEXT_SELECTORS = {
     # 广东生态环境厅：通用规则选到 .content（"现在位置"、来源、"【字体：小 中 大】""分享到"）
     "gdee.gd.gov.cn": '//*[@id="logPanel"]',
@@ -2398,14 +2399,7 @@ def _collect_lines(
     return lines, reached
 
 
-def _body_node(
-    root: etree._Element, host: str | None = None, *, text: bool = True
-) -> etree._Element | None:
-    """正文区。text=False：找发文机关、文号、发布日期用的范围，不用 _SITE_TEXT_SELECTORS（和加这些
-    规则以前选的一样）。"""
-    site_text = _SITE_TEXT_SELECTORS.get(host or "") if text else None
-    if site_text and (node := _longest(root.xpath(site_text))) is not None:
-        return node
+def _body_node(root: etree._Element, host: str | None = None) -> etree._Element | None:
     if host in _SCRIPT_BODY_HOSTS and (node := _script_body_node(root)) is not None:
         return node
     site = _SITE_BODY_SELECTORS.get(host or "")
@@ -2419,10 +2413,37 @@ def _body_node(
     return _density_body_node(root)
 
 
-def _skipped_blocks(node: etree._Element, host: str, *, text: bool = True) -> frozenset:
-    """正文区里取正文时跳过的块：_SITE_JUNK，取正文时（text）再加 _SITE_TEXT_JUNK。"""
-    paths = [_SITE_JUNK.get(host), _SITE_TEXT_JUNK.get(host) if text else None]
+def _skipped_blocks(node: etree._Element, host: str, *, site_text: bool = False) -> frozenset:
+    """正文区里取正文时跳过的块：_SITE_JUNK；用 _SITE_TEXT_SELECTORS 的框时再加 _SITE_TEXT_JUNK。"""
+    paths = [_SITE_JUNK.get(host), _SITE_TEXT_JUNK.get(host) if site_text else None]
     return frozenset(e for path in paths if path for e in node.xpath(path))
+
+
+def _no_body(lines: list[str]) -> bool:
+    """取出来的字算不上正文：不到 30 字，或者只有"点击正文"这类下载入口（PDF-only 页面）。"""
+    text = "\n".join(lines)
+    return len(text) < 30 or ("点击正文" in text and not any(len(line) > 60 for line in lines))
+
+
+def _text_node(
+    root: etree._Element,
+    host: str,
+    main_node: etree._Element | None,
+    dialogs: frozenset = frozenset(),
+) -> tuple[etree._Element | None, frozenset]:
+    """取正文用的正文区和区里跳过的块。_SITE_TEXT_SELECTORS 的网站先用那里写的框；框找不到、不到
+    20 字，或者框里取出来的算不上正文（只有一张图片这类）时，照旧用原来的正文区 main_node
+    （_body_node 选的，和加这些规则以前完全一样）。parse_detail 和 outside_body_lines 都用这里，
+    refetch-bodies 核对去掉的行时和取正文是同一个区。"""
+    selector = _SITE_TEXT_SELECTORS.get(host)
+    node = _longest(root.xpath(selector)) if selector else None
+    if node is not None:
+        skipped = _skipped_blocks(node, host, site_text=True)
+        if not _no_body(_plain_lines(node, skipped | dialogs)):
+            return node, skipped
+    if main_node is None:
+        return None, frozenset()
+    return main_node, _skipped_blocks(main_node, host)
 
 
 def _longest(nodes: list[etree._Element]) -> etree._Element | None:
@@ -2927,7 +2948,8 @@ def outside_body_lines(html_text: str, url: str) -> list[str] | None:
         return None
     body = root.xpath("//body")
     host = (urlsplit(url).hostname or "").lower()
-    node = _body_node(root, host)
+    dialogs = frozenset(_search_throttle_dialogs(root, url))
+    node, skipped = _text_node(root, host, _body_node(root, host), dialogs)
     if not body or node is None:
         return None
     # 从 body 开始遍历前，也检查 html 等祖先；隐藏祖先不能被可见子元素“覆盖”。
@@ -2936,7 +2958,6 @@ def outside_body_lines(html_text: str, url: str) -> list[str] | None:
         for parent in body[0].iterancestors()
     ):
         return []
-    skipped = _skipped_blocks(node, host)
     parts: list[str] = []
 
     def visit(element: etree._Element, inside: bool) -> None:
@@ -3127,9 +3148,10 @@ def parse_detail(html_text: str, url: str) -> DetailResult:
     if needs_body and _PROTECTION.search(_page_words(root, dialogs)):
         return DetailResult(failure_reason="防护页或验证码")
     host = (urlsplit(url).hostname or "").lower()
-    node = _body_node(root, host)
-    # 找发文机关、文号、发布日期的范围（_SITE_TEXT_SELECTORS 的网站和取正文的不一样，见那里）
-    meta = _body_node(root, host, text=False)
+    # meta：原来的正文区，找发文机关、文号、发布日期都按它（和以前一样）；node：取正文的正文区，
+    # _SITE_TEXT_SELECTORS 的网站可能更窄（见 _text_node）
+    meta = _body_node(root, host)
+    node, skipped = _text_node(root, host, meta, dialogs)
     verified = frozenset(root.xpath(_VERIFIED_BODY)) if needs_body else frozenset()
     if needs_body and (
         node is None or not (node in verified or any(a in verified for a in node.iterancestors()))
@@ -3145,24 +3167,24 @@ def parse_detail(html_text: str, url: str) -> DetailResult:
             failure_reason=None if attachments else "未识别到正文容器",
             page_titles=_page_titles(root),
         )
-    lines = _plain_lines(node, _skipped_blocks(node, host) | dialogs)
+    lines = _plain_lines(node, skipped | dialogs)
     raw_body = "\n".join(lines)
     # 找发文机关、文号、发布日期的范围：页面上正文节点前面的字（最后 700 字）。按节点所在的位置
     # 截，不按正文第一句在整页文字里第一次出现的地方截（标题在上面重复一遍时会截早，漏掉中间的
     # 发布信息）；正文不在页面结构里（从页面自带脚本里取的）时用整页前 700 字。
-    # 节点按 meta（不用 _SITE_TEXT_SELECTORS 时选的）：找到的和以前一样；没选到时和以前没选到
-    # 正文区时一样，用整页前 700 字、不看正文的行
+    # 节点用原来的正文区 meta；它没选到（只选到 _SITE_TEXT_SELECTORS 的框）时和以前没选到正文区
+    # 一样，用整页前 700 字、不看正文的行
     if meta is None:
         meta_lines = []
-    elif meta is node and host not in _SITE_TEXT_JUNK:
+    elif meta is node:
         meta_lines = lines
     else:
-        meta_lines = _plain_lines(meta, _skipped_blocks(meta, host, text=False) | dialogs)
+        meta_lines = _plain_lines(meta, _skipped_blocks(meta, host) | dialogs)
     before = _lines_before(body[0], meta, dialogs) if body and meta is not None else None
     prefix = "\n".join(before)[-700:] if before is not None else plain[:700]
     attachments = _attachments(root, url)
     # PDF-only 页面只有下载入口，HTML 正文为空；仍保留附件题录。
-    if len(raw_body) < 30 or ("点击正文" in raw_body and not any(len(line) > 60 for line in lines)):
+    if _no_body(lines):
         raw_body = ""
     if needs_body and not (
         len(raw_body) >= _COMPLETE_MIN and "。" in raw_body and not _PROTECTION.search(raw_body)

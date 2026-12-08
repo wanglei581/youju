@@ -1,6 +1,7 @@
 """12/08 线上读不出的名单：第二遍表头、.et 表格、WPS 表格的空白格、按内容认表格和 Word 97、
 下载太快被挡、按现在的规则重读一次。只用合成文件和仓库里原有的样例文件。"""
 
+import zipfile
 from datetime import UTC, date, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
@@ -18,6 +19,8 @@ from youju.lists.service import (
     LEGACY_PROTECTED,
     LEGACY_UNSUPPORTED,
     NO_TABLE,
+    PROTECTED,
+    THROTTLED_REASON,
     _rereadable,
     _should_attempt,
     parse_lists,
@@ -84,7 +87,7 @@ def test_trimmed_rows_still_have_a_budget(monkeypatch) -> None:
         parse_attachment_result(real, "xlsx")
     # 原始格数（含空白格）另有上限
     monkeypatch.setattr(parser, "_MAX_RAW_CELLS", 1_000)
-    with pytest.raises(ValueError, match="空白格过多"):
+    with pytest.raises(ValueError, match="空白格或空行过多"):
         parse_attachment_result(_wide_xlsx([["企业名称"], ["示例科技有限公司"]]), "xlsx")
 
 
@@ -96,6 +99,29 @@ def test_blank_rows_do_not_count_after_trimming(monkeypatch) -> None:
         parse_table_rows(iter(rows))
     data = _wide_xlsx([["企业名称"], ["示例科技有限公司"]], width=5, blank_rows=50)
     assert [e.name for e in parse_attachment(data, "xlsx")] == ["示例科技有限公司"]
+
+
+def _far_row_xlsx(row_number: int) -> bytes:
+    """名单后面跳到很远的一行（行号直接写在文件里）：中间缺的行读出来都是一个格子也没有的空行。"""
+    source = zipfile.ZipFile(BytesIO(_xlsx([["企业名称"], ["示例科技有限公司"]])))
+    output = BytesIO()
+    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+        for item in source.infolist():
+            data = source.read(item.filename)
+            if item.filename == "xl/worksheets/sheet1.xml":
+                far = f'<row r="{row_number}"><c r="A{row_number}" t="inlineStr"><is><t>备注</t>'
+                data = data.replace(b"</sheetData>", f"{far}</is></c></row></sheetData>".encode())
+            archive.writestr(item, data)
+    return output.getvalue()
+
+
+def test_far_rows_have_a_budget(monkeypatch) -> None:
+    """空行不算进去掉空白格以后的预算，但原始行数另有上限（_MAX_RAW_ROWS）：几 KB 的文件把行号写到
+    很远，不能让它空转很久（agy 审阅 12/08）。"""
+    assert [e.name for e in parse_attachment(_far_row_xlsx(5_000), "xlsx")] == ["示例科技有限公司"]
+    monkeypatch.setattr(parser, "_MAX_RAW_ROWS", 1_000)
+    with pytest.raises(ValueError, match="空白格或空行过多"):
+        parse_attachment_result(_far_row_xlsx(5_000), "xlsx")
 
 
 def test_spreadsheets_are_read_by_content() -> None:
@@ -333,7 +359,11 @@ def test_throttled_download_is_retried_later(session) -> None:
     )
     parse_lists(session, fetcher=fake)
     record = session.query(ListParse).filter_by(document_id=document.id).one()
-    assert (record.status, record.failure_reason) == ("unsupported", "暂不支持防护页或验证码")
+    # 新记下的防护页换了说法（PROTECTED），不会被当成以前的记录再重读
+    assert (record.status, record.failure_reason) == ("unsupported", PROTECTED)
+    calls = list(fake.calls)
+    parse_lists(session, fetcher=fake)
+    assert fake.calls == calls
 
 
 def test_only_short_throttle_replies_count(session) -> None:
@@ -345,7 +375,19 @@ def test_only_short_throttle_replies_count(session) -> None:
     fake = FakeFetcher({long_page: FetchResult(long_page, "ok", final_url=long_page, text=text)})
     parse_lists(session, fetcher=fake)
     record = session.query(ListParse).filter_by(document_id=document.id).one()
-    assert (record.status, record.failure_reason) == ("unsupported", "暂不支持防护页或验证码")
+    assert (record.status, record.failure_reason) == ("unsupported", PROTECTED)
+
+    # 很短，但后半段有"验证码"：按防护页记（验证码这类字在整个回复里找，不只看前 1000 字）
+    captcha_late = "https://kjt.example.gov.cn/files/2026-g.xlsx"
+    document = _direct_list(session, captcha_late, date(2026, 11, 4))
+    text = "<div>访问过于频繁</div>" + "<p>示例</p>" * 120 + "<p>请输入验证码</p>"
+    assert 1000 < len(text) <= 2000
+    fake.responses[captcha_late] = FetchResult(
+        captcha_late, "ok", final_url=captcha_late, text=text
+    )
+    parse_lists(session, fetcher=fake)
+    record = session.query(ListParse).filter_by(document_id=document.id).one()
+    assert (record.status, record.failure_reason) == ("unsupported", PROTECTED)
 
     retry_tip = "https://kjt.example.gov.cn/files/2026-e.xlsx"
     document = _direct_list(session, retry_tip, date(2026, 11, 3))
@@ -378,6 +420,33 @@ def test_reread_throttled_again_is_retried_later(session) -> None:
     assert report.rereads == 0
     record = session.query(ListParse).filter_by(document_id=document.id).one()
     assert (record.status, record.entry_count) == ("ok", 1)
+
+
+def test_same_source_is_reread_once_per_round(session) -> None:
+    """要重读的列表里同一个网址出现两次（附件题录重复等）：只读一次；读之前记录已经不是要重读的
+    那几种了，就不读（agy 审阅 12/08）。"""
+    url = "https://kjt.example.gov.cn/files/2026-h.xlsx"
+    document = _direct_list(session, url, date(2026, 11, 2), "empty", LEGACY_NO_TABLE)
+    fake = FakeFetcher({url: _ok(url, _PROJECTS)})
+    info = list_service.classify_title(document.title, None)
+    item = (document, info, url, "xlsx", "detail")
+    done = list_service._reread(session, [item, item], fake, None, list_service._AIStats())
+    assert done == (1, 0)
+    assert fake.calls == [url]
+    record = session.query(ListParse).filter_by(document_id=document.id).one()
+    assert (record.status, record.entry_count) == ("ok", 1)
+
+
+def test_throttled_reread_keeps_entries_already_read(session) -> None:
+    """重读时被"访问过于频繁"挡回来，只对没有名单的记录改成抓取失败；已经读出名单的照旧。"""
+    url = "https://kjt.example.gov.cn/files/2026-i.xlsx"
+    document = _direct_list(session, url, date(2026, 11, 2))
+    parse_lists(session, fetcher=FakeFetcher({url: _ok(url, _PROJECTS)}))
+    info = list_service.classify_title(document.title, None)
+    list_service._save(session, document, url, "detail", info, None, THROTTLED_REASON, reread=True)
+    record = session.query(ListParse).filter_by(document_id=document.id).one()
+    assert (record.status, record.entry_count) == ("ok", 1)
+    assert [e.name for e in session.query(ListEntry)] == ["示例智能科技有限公司"]
 
 
 def test_direct_et_list_is_read(session) -> None:

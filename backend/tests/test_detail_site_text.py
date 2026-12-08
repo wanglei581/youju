@@ -13,13 +13,18 @@ BODY = (
     "2026年12月4日",
 )
 _CONTENT = "".join(f"<p>{line}</p>" for line in BODY)
+# 广东生态环境厅二维码块的行内样式（和真实页面一样，带浅灰色字）
+_GDEE_QR_STYLE = (
+    "margin:auto; position:relative; text-align: center; color: #999; font-size: 12px; "
+    "line-height: 26px;"
+)
 
 PAGES = {
     "gdee.gd.gov.cn": (
         "<div class='content'><div class='hidden-xs nav-gradient'>现在位置：<a>首页</a> &gt; "
         "<a>公告通知</a></div><div class='holder'><div class='headline'><p>示例公告</p></div>"
         "<div><div>2026-12-04 来源： 本网</div><div>【字体：小 中 大】</div><div>分享到：</div>"
-        f"</div><div class='article' id='logPanel'>{_CONTENT}<div style='margin:auto'>"
+        f"</div><div class='article' id='logPanel'>{_CONTENT}<div style='{_GDEE_QR_STYLE}'>"
         "扫一扫在手机打开当前页 <div id='qrcode'></div></div></div></div></div>"
     ),
     "swt.sc.gov.cn": (
@@ -133,6 +138,31 @@ def test_site_text_rule_falls_back_when_element_missing(monkeypatch) -> None:
     assert parse_detail(page, url) == result
 
 
+def test_site_text_rule_falls_back_when_box_has_no_body(monkeypatch) -> None:
+    """框里取出来的算不上正文（只有一张图片和文件名，不到 30 字）：照旧用原来的正文区，不把正文
+    清空（12/08 抽样：浙江市场监管局的遗失声明只有一张图片）。"""
+    image_only = "<p><img src='/a.jpg'/>示例公司营业执照遗失声明.jpg</p>"
+    page = _page("zjamr.zj.gov.cn").replace(_CONTENT, image_only)
+    url = "https://zjamr.zj.gov.cn/art/2026/12/4/art_1.html"
+    result = parse_detail(page, url)
+    assert "遗失声明" in result.body_text
+    lines = outside_body_lines(page, url)
+    _without_site_text(monkeypatch)
+    assert parse_detail(page, url) == result
+    assert outside_body_lines(page, url) == lines
+
+
+def test_styled_qr_block_is_not_proof_for_refetch() -> None:
+    """gdee 的二维码块带行内样式：取正文时照样跳过，但 refetch-bodies 核对时不拿它作证（行内样式
+    只认普通排版，见 outside_body_lines），所以这类网站预览里归"其他变化"，看过再加 --include-changed。"""
+    page = _page("gdee.gd.gov.cn")
+    url = "https://gdee.gd.gov.cn/ggtz3126/content/post_1.html"
+    assert "扫一扫" not in parse_detail(page, url).body_text
+    lines = outside_body_lines(page, url)
+    assert lines is not None
+    assert "扫一扫在手机打开当前页" not in lines
+
+
 def test_site_text_rule_only_for_its_host() -> None:
     """规则只对写明的网站（主机名精确匹配）用。"""
     page = _page("swj.taizhou.gov.cn")
@@ -142,12 +172,12 @@ def test_site_text_rule_only_for_its_host() -> None:
 
 def test_removed_lines_are_page_words_for_refetch() -> None:
     """youju refetch-bodies 核对去掉的行时，按同一个正文区找正文外面的字：二维码块（_SITE_TEXT_JUNK）
-    也算正文外面的。"""
+    也算正文外面的（这里去掉了它的行内样式，带样式的见下一个测试）。"""
     lines = outside_body_lines(_page("swt.sc.gov.cn"), "https://swt.sc.gov.cn/a.shtml")
     assert lines is not None
     assert "示例公告" in lines and "上一篇：下一篇：" in lines
     assert not set(BODY) & set(lines)
-    page = _page("gdee.gd.gov.cn").replace(" style='margin:auto'", "")
+    page = _page("gdee.gd.gov.cn").replace(f" style='{_GDEE_QR_STYLE}'", "")
     lines = outside_body_lines(page, "https://gdee.gd.gov.cn/ggtz3126/content/post_1.html")
     assert lines is not None
     assert "扫一扫在手机打开当前页" in lines

@@ -77,11 +77,14 @@ _MAX_TEXT_CHARS = 8 * 1024 * 1024
 # 137 万个、0.6 秒读完）。这种表按去掉末尾空白格、空行以后的样子算预算（_TableBudget trim）；
 # 原始格数另有这个上限，免得每行都很宽的文件拖住整批解析（2000 万格本机约 2 秒）
 _MAX_RAW_CELLS = 20_000_000
+# 原始行数（含空行）的上限：行号跳着写的文件，中间缺的行读出来都是空行、一个格子也没有，只限格数
+# 拦不住（几 KB 的文件把行号写到二十亿，要空转几分钟）。一张表最多 1048576 行，留几张表的余量
+_MAX_RAW_ROWS = 4_000_000
 # 以前按原始格数算预算、因此没读的 .xlsx 记的是这句（service 按它重读一次）；去掉空白格以后
 # 仍超的记下面两句，和它不一样
 OVER_BUDGET = "暂不支持超过安全解析预算的表格（行列或单元格过多）"
 _OVER_BUDGET_TRIMMED = "暂不支持超过安全解析预算的表格（去掉空白格后行列或单元格仍过多）"
-_OVER_RAW = "暂不支持超过安全解析预算的表格（空白格过多）"
+_OVER_RAW = "暂不支持超过安全解析预算的表格（空白格或空行过多）"
 
 
 def _blank(value: object) -> bool:
@@ -96,19 +99,22 @@ class _TableBudget:
     cells: int = 0
     text_chars: int = 0
     raw_cells: int = 0
+    raw_rows: int = 0
 
     def read(
         self, rows: Iterable[list[object] | tuple[object, ...]], *, trim: bool = False
     ) -> list[list[object]]:
         """trim（只给 .xlsx 用）：每行去掉末尾的空白格、整行空白的不要，再按剩下的算预算；
-        原始格数另按 _MAX_RAW_CELLS 限。空白格和空行不影响抽取（_rule_entries、_picked_entries
-        本来就跳过），所以读得出的结果不变，只是不再因为它们整份不读。PDF 不用：pdf_sandbox 里按
-        原始格数先算一遍预算、超了就截在那一行，这里要用同样的数法才能照样报错。"""
+        原始格数、行数另按 _MAX_RAW_CELLS、_MAX_RAW_ROWS 限。空白格和空行不影响抽取
+        （_rule_entries、_picked_entries 本来就跳过），所以读得出的结果不变，只是不再因为它们
+        整份不读。PDF 不用：pdf_sandbox 里按原始格数先算一遍预算、超了就截在那一行，这里要用同样的
+        数法才能照样报错。"""
         result = []
         for row in rows:
             if trim:
                 self.raw_cells += len(row)
-                if self.raw_cells > _MAX_RAW_CELLS:
+                self.raw_rows += 1
+                if self.raw_cells > _MAX_RAW_CELLS or self.raw_rows > _MAX_RAW_ROWS:
                     raise ValueError(_OVER_RAW)
                 end = len(row)
                 while end and _blank(row[end - 1]):

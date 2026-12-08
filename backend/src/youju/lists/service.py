@@ -66,11 +66,15 @@ _PROTECTED = re.compile(r"验证码|人机验证|安全验证|访问过于频繁
 # 网站嫌下载太快、回一句"访问过于频繁，请稍后再试"（12/08 浙江多个网站的附件下载都会这样回，整个
 # 回复只有几十个字节）：是暂时的，按抓取失败记、过 6 小时再试。以前和验证码页一样记"暂不支持防护页
 # 或验证码"、不再重试，这样记下的重读一次（_rereadable）。只认很短的回复（_THROTTLE_MAX_CHARS 字
-# 以内）；长网页里带这几个字的和以前一样按防护页记
+# 以内），而且整个回复里没有验证码这类字（_NOT_THROTTLE）；长网页里带这几个字的和以前一样按防护页记
 _THROTTLED = re.compile(r"访问过于频繁")
+_NOT_THROTTLE = re.compile(r"验证码|人机验证|安全验证|异常访问")
 _THROTTLE_MAX_CHARS = 2000
 THROTTLED_REASON = "抓取失败：访问过于频繁"
+# 防护页、验证码页：以前（main）记的是 LEGACY_PROTECTED，现在记 PROTECTED，换个说法免得新记下的被
+# 当成以前的记录再重读（和 LEGACY_NO_TABLE / NO_TABLE 一样）
 LEGACY_PROTECTED = "暂不支持防护页或验证码"
+PROTECTED = "暂不支持验证码或防护页"
 
 log = logging.getLogger(__name__)
 
@@ -215,8 +219,14 @@ def _save(
         select(ListParse).where(ListParse.document_id == doc.id, ListParse.source_url == url)
     )
     # 按现在的规则重读时又被"访问过于频繁"挡回来的：是暂时的，往下按平常的抓取失败记（failed，
-    # 6 小时后再试，不再占重读的名额）。能重读的记录（_rereadable）都没有名单，不会清掉已读到的企业
-    throttled_reread = reread and failure == THROTTLED_REASON
+    # 6 小时后再试，不再占重读的名额）。只对没有名单的记录（读出空、暂不支持的）这样做，不会清掉
+    # 已读到的企业
+    throttled_reread = (
+        reread
+        and failure == THROTTLED_REASON
+        and record is not None
+        and record.status in ("empty", "unsupported")
+    )
     if (
         failure
         and record is not None
@@ -309,14 +319,14 @@ def _parse_source(
     if (
         len(response.text) <= _THROTTLE_MAX_CHARS
         and _THROTTLED.search(head)
-        and not re.search(r"验证码|人机验证|安全验证", head)
+        and not _NOT_THROTTLE.search(response.text)
     ):
         _save(session, doc, url, kind, classification, None, THROTTLED_REASON, reread=reread)
         return
     try:
         partial_reason = None
         if _PROTECTED.search(head):
-            raise ValueError(LEGACY_PROTECTED)
+            raise ValueError(PROTECTED)
         actual_extension = (
             "pdf" if extension == "html" and response.content.startswith(b"%PDF-") else extension
         )
@@ -712,13 +722,27 @@ def _reread(
             .distinct()
         )
     )
-    wanted = [
-        item
-        for item in rereads
-        if not (item[4] == "detail" and item[3] == "html" and item[0].id in with_entries)
-    ]
+    # 同一份文件里同一个网址只读一次（附件题录里重复列了、和文件本身的网址相同等，记录只有一条）
+    seen: set[tuple[int, str]] = set()
+    wanted = []
+    for item in rereads:
+        doc, _info, url, extension, kind = item
+        layout_table = kind == "detail" and extension == "html" and doc.id in with_entries
+        if (doc.id, url) in seen or layout_table:
+            continue
+        seen.add((doc.id, url))
+        wanted.append(item)
     wanted.sort(key=lambda item: (item[0].publish_date, item[0].id), reverse=True)
-    for doc, info, url, extension, kind in wanted[:REREAD_LIMIT]:
+    done = 0
+    for index, (doc, info, url, extension, kind) in enumerate(wanted):
+        if done == REREAD_LIMIT:
+            return done, len(wanted) - index
+        # 读之前再看一眼记录：这一轮里已经变了的（不再是要重读的那几种）就不读
+        record = session.scalar(
+            select(ListParse).where(ListParse.document_id == doc.id, ListParse.source_url == url)
+        )
+        if not _rereadable(record, extension):
+            continue
         _parse_source(
             session,
             doc,
@@ -730,5 +754,5 @@ def _reread(
             _ai_picker(ai_client, doc.title, ai_stats),
             reread=True,
         )
-    done = min(len(wanted), REREAD_LIMIT)
-    return done, len(wanted) - done
+        done += 1
+    return done, 0
