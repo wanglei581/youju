@@ -2704,15 +2704,21 @@ def test_local_set_config_repost_auto_merge_switch(tmp_path):
         "YOUJU_AI_MODEL=deepseek-chat\nYOUJU_REPOST_AUTO_MERGE=1\n"
     )
 
-    # 只收 0 或 1，有一项不对整批不写
+    # 只收 0 或 1（空的也不收），有一项不对整批不写；写错的值不回显
     before = env.read_bytes()
-    for args, typed in [
-        ([*script, "--only", "YOUJU_REPOST_AUTO_MERGE=true"], ""),
-        ([*script, "--only", "YOUJU_DEADLINE_AUTO_VERIFY=1", "YOUJU_REPOST_AUTO_MERGE=2"], ""),
-        (script, f"YOUJU_REPOST_AUTO_MERGE=yes\n{_end_line(0)}\n"),
+    for args, typed, wrong in [
+        ([*script, "--only", "YOUJU_REPOST_AUTO_MERGE=true"], "", "YOUJU_REPOST_AUTO_MERGE=true"),
+        ([*script, "--only", "YOUJU_REPOST_AUTO_MERGE="], "", None),
+        (
+            [*script, "--only", "YOUJU_DEADLINE_AUTO_VERIFY=1", "YOUJU_REPOST_AUTO_MERGE=2"],
+            "",
+            "YOUJU_REPOST_AUTO_MERGE=2",
+        ),
+        (script, f"YOUJU_REPOST_AUTO_MERGE=yes\n{_end_line(0)}\n", "YOUJU_REPOST_AUTO_MERGE=yes"),
     ]:
         code, out = _tty(args, typed)
         assert code == 1 and ("只能是 0 或 1" in out or "格式不对" in out), (args, out)
+        assert wrong is None or wrong not in out, (args, out)
         assert env.read_bytes() == before, args
 
 
