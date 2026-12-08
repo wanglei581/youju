@@ -771,7 +771,7 @@ def _direct_list_document(session, url: str) -> None:
 
 
 def test_direct_unsupported_format_is_not_fetched(session) -> None:
-    _direct_list_document(session, "https://kw.beijing.gov.cn/old-list.et")
+    _direct_list_document(session, "https://kw.beijing.gov.cn/old-list.ofd")
     fake = FakeFetcher({})
     report = parse_lists(session, fetcher=fake)
     assert report.failures == {"暂不支持旧版或专有格式": 1}

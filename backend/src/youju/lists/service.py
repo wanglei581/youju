@@ -17,6 +17,7 @@ from youju.crawler.detail_service import REFETCH_FAILURE_PREFIX, _government_url
 from youju.crawler.fetcher import MAX_RESPONSE_BYTES, PoliteFetcher
 from youju.lists.parser import (
     MAX_PDF_PAGES,
+    OVER_BUDGET,
     NameColumnPicker,
     ParsedEntry,
     parse_attachment_result,
@@ -32,15 +33,16 @@ from youju.models import (
     Source,
 )
 
-SUPPORTED = {"pdf", "xlsx", "xls", "docx", "doc", "wps"}
+SUPPORTED = {"pdf", "xlsx", "xls", "et", "docx", "doc", "wps"}
 # 10/15 起详情页也识别脚本里的附件链接。旧名单详情且尚未读出企业名的，按新规则补附件。
 # 成功后不再重抓；临时失败按详情重试规则退避，永久失败停止。每轮最多 RESCAN_LIMIT 份。
 RESCAN_DETAILS_BEFORE = datetime(2026, 10, 15, 8, 0, tzinfo=UTC)
 RESCAN_LIMIT = 100
-UNSUPPORTED = {"et", "ofd", "zip", "rar"}
-# 10/16 起能读 Word 97 二进制（.doc、金山 WPS 文字的 .wps，见 lists/doc97.py）。
-# 以前的代码把这两种附件一律记作下面这句原话；原因恰好是这句原话的补解析一次。
-# 不看时间：上线前每一轮都还跑在旧代码上，会继续记这句话（#272 审阅）。新代码对 .doc/.wps 的
+UNSUPPORTED = {"ofd", "zip", "rar"}
+# 10/16 起能读 Word 97 二进制（.doc、金山 WPS 文字的 .wps，见 lists/doc97.py），12/08 起能读金山
+# WPS 表格的 .et（和 .xls 一样是 Excel 97 二进制，见 parser._sheet_entries）。
+# 以前的代码把这几种附件一律记作下面这句原话；原因恰好是这句原话的补解析一次。
+# 不看时间：上线前每一轮都还跑在旧代码上，会继续记这句话（#272 审阅）。新代码对 .doc/.wps/.et 的
 # 失败原因都带括号说明（如"……（不是 Word 97 文档）"），补过一次就不再等于原话
 LEGACY_UNSUPPORTED = "暂不支持旧版或专有格式"
 # PDF 只读了前 N 页的记录：原因恰好是 parser 写的截断原话（"PDF 共567页，仅解析前300页"，
@@ -49,8 +51,23 @@ LEGACY_UNSUPPORTED = "暂不支持旧版或专有格式"
 # （已有条目照旧，见 _save）。两种情况都不再是原话，所以只重读一次（Codex 审阅 #274）
 _PDF_TRUNCATED = re.compile(r"(?:暂不支持扫描件；)?PDF 共\d+页，仅解析前(\d+)页")
 WORD97_EXTENSIONS = {"doc", "wps"}
+LEGACY_REREAD_EXTENSIONS = WORD97_EXTENSIONS | {"et"}
+# 读出来没有企业名的记录记的原因。12/08 起换成 NO_TABLE：以前记 LEGACY_NO_TABLE 的是按当时的规则
+# 读的（那时还没有 AI 认列、parser._NAME_HEADERS_MORE 这些表头），"empty" 又是永久状态、不会再读，
+# 所以原因恰好是旧原话的按现在的规则重读一次（_rereadable，和上面一样不看时间）。去掉空白格以前
+# 因为超预算没读的 .xlsx（原因恰好是 parser.OVER_BUDGET）也重读一次。重读每轮最多 REREAD_LIMIT 份、
+# 新发的先读；重读的结果和平常一样写，没读成（抓不到、仍读不出）的原状态和条目照旧、原因后面加
+# "；重读失败：……"（见 _save），不再是原话，所以只重读一次
+LEGACY_NO_TABLE = "未识别到企业或机构名称表格"
+NO_TABLE = "没有识别到企业或机构名称表格"
+REREAD_LIMIT = 100
 PERMANENT = {"ok", "empty", "unsupported"}
 _PROTECTED = re.compile(r"验证码|人机验证|安全验证|访问过于频繁|异常访问")
+# 网站嫌下载太快、回一句"访问过于频繁，请稍后再试"（12/08 浙江多个网站的附件下载都会这样回）：
+# 是暂时的，按抓取失败记、过 6 小时再试。以前和验证码页一样记"暂不支持防护页或验证码"、不再重试，
+# 这样记下的重读一次（_rereadable）
+_THROTTLED = re.compile(r"访问过于频繁|请稍后再试")
+LEGACY_PROTECTED = "暂不支持防护页或验证码"
 
 log = logging.getLogger(__name__)
 
@@ -76,6 +93,9 @@ class ListReport:
     # 规则找不到名称列、请 AI 认列的表格数，和其中 AI 认出列、抽到机构名称的表格数
     ai_tables_tried: int = 0
     ai_tables_found: int = 0
+    # 按现在的规则重读的记录数（见 LEGACY_NO_TABLE），和超过 REREAD_LIMIT 留到下一轮的
+    rereads: int = 0
+    rereads_pending: int = 0
 
 
 # 每个来源文件（详情页或一个附件）最多请 AI 认几次列：多表格的附件不至于调用太多次
@@ -130,7 +150,7 @@ def _should_attempt(record: ListParse | None, extension: str | None = None) -> b
     if (
         record.status == "unsupported"
         and record.failure_reason == LEGACY_UNSUPPORTED
-        and (extension or _extension(record.source_url)).lower() in WORD97_EXTENSIONS
+        and (extension or _extension(record.source_url)).lower() in LEGACY_REREAD_EXTENSIONS
     ):
         return True
     # 和 failed 一样 6 小时内不重复试（临时抓取失败后会留着原话，见 _save）
@@ -138,6 +158,22 @@ def _should_attempt(record: ListParse | None, extension: str | None = None) -> b
         return True
     return record.status not in PERMANENT and record.attempted_at < datetime.now(UTC) - timedelta(
         hours=6
+    )
+
+
+def _rereadable(record: ListParse | None, extension: str | None = None) -> bool:
+    """按以前的规则没读出企业名、按现在的规则重读一次的记录（见 LEGACY_NO_TABLE）。extension 同
+    _should_attempt。详情页本身的记录、这份文件已经有企业名的不重读，在 parse_lists 里另外挑掉。"""
+    if record is None:
+        return False
+    if record.status == "empty" and record.failure_reason == LEGACY_NO_TABLE:
+        return True
+    if record.status == "unsupported" and record.failure_reason == LEGACY_PROTECTED:
+        return True
+    return (
+        record.status == "unsupported"
+        and record.failure_reason == OVER_BUDGET
+        and (extension or _extension(record.source_url)).lower() == "xlsx"
     )
 
 
@@ -167,18 +203,22 @@ def _save(
     entries: list[ParsedEntry] | None,
     failure: str | None = None,
     partial_reason: str | None = None,
+    reread: bool = False,
 ) -> None:
+    """reread：按现在的规则重读一次（_rereadable）的结果。"""
     if _url_too_long(url):
         return
     record = session.scalar(
         select(ListParse).where(ListParse.document_id == doc.id, ListParse.source_url == url)
     )
-    if failure and record is not None and _cut_below_limit(record):
+    if failure and record is not None and (reread or _cut_below_limit(record)):
         # 重读以前被截断的名单没成功：原来的条目和状态照旧。不能因为一次失败清掉已读到的企业，
         # 也不能把 ok/empty/扫描件这些永久状态变成每 6 小时重试的 failed。
         # 抓取失败（网站临时出错）留着原话，6 小时后再试；解析出错、仍是扫描件等确定的结果
-        # 在原因后面记上，不再重读（Codex 审阅 #274）
-        if not failure.startswith("抓取失败"):
+        # 在原因后面记上，不再重读（Codex 审阅 #274）。
+        # 按现在的规则重读（reread）没读成的：原来就是永久状态，抓取失败也记上、不再重读，免得
+        # 打不开的链接每轮都占着重读的名额
+        if reread or not failure.startswith("抓取失败"):
             record.failure_reason = f"{record.failure_reason}；重读失败：{failure}"
         record.attempted_at = datetime.now(UTC)
         session.commit()
@@ -197,9 +237,7 @@ def _save(
         if entries
         else "empty"
     )
-    record.failure_reason = (
-        failure or partial_reason or ("未识别到企业或机构名称表格" if not entries else None)
-    )
+    record.failure_reason = failure or partial_reason or (NO_TABLE if not entries else None)
     record.entry_count = len(entries or [])
     record.attempted_at = datetime.now(UTC)
     for entry in entries or []:
@@ -228,14 +266,16 @@ def _parse_source(
     classification: ListClassification,
     fetcher: PoliteFetcher,
     pick: NameColumnPicker | None = None,
+    reread: bool = False,
 ) -> None:
     if _url_too_long(url):
         return
     if extension not in SUPPORTED and extension != "html":
-        _save(session, doc, url, kind, classification, None, "暂不支持旧版或专有格式")
+        reason = "暂不支持旧版或专有格式"
+        _save(session, doc, url, kind, classification, None, reason, reread=reread)
         return
     if not _government_url(url):
-        _save(session, doc, url, kind, classification, None, "非政府网站")
+        _save(session, doc, url, kind, classification, None, "非政府网站", reread=reread)
         return
     response = fetcher.fetch(url)
     if response.status != "ok":
@@ -246,18 +286,23 @@ def _parse_source(
             if response.status == "unsupported_host"
             else f"抓取失败：{response.status}"
         )
-        _save(session, doc, url, kind, classification, None, reason)
+        _save(session, doc, url, kind, classification, None, reason, reread=reread)
         return
     if not _government_url(response.final_url or url):
-        _save(session, doc, url, kind, classification, None, "非政府网站重定向")
+        _save(session, doc, url, kind, classification, None, "非政府网站重定向", reread=reread)
         return
     if len(response.content) > MAX_RESPONSE_BYTES:
-        _save(session, doc, url, kind, classification, None, "文件超过20MB")
+        _save(session, doc, url, kind, classification, None, "文件超过20MB", reread=reread)
+        return
+    head = response.text[:1000]
+    if _THROTTLED.search(head) and not re.search(r"验证码|人机验证|安全验证", head):
+        reason = "抓取失败：访问过于频繁"
+        _save(session, doc, url, kind, classification, None, reason, reread=reread)
         return
     try:
         partial_reason = None
-        if _PROTECTED.search(response.text[:1000]):
-            raise ValueError("暂不支持防护页或验证码")
+        if _PROTECTED.search(head):
+            raise ValueError(LEGACY_PROTECTED)
         actual_extension = (
             "pdf" if extension == "html" and response.content.startswith(b"%PDF-") else extension
         )
@@ -274,9 +319,18 @@ def _parse_source(
             if isinstance(exc, ValueError) and str(exc).startswith("暂不支持")
             else f"解析失败：{name or exc.__class__.__name__}"
         )
-        _save(session, doc, url, kind, classification, None, reason)
+        _save(session, doc, url, kind, classification, None, reason, reread=reread)
     else:
-        _save(session, doc, url, kind, classification, entries, partial_reason=partial_reason)
+        _save(
+            session,
+            doc,
+            url,
+            kind,
+            classification,
+            entries,
+            partial_reason=partial_reason,
+            reread=reread,
+        )
 
 
 def _details_to_rescan(session: Session, selected_ids: list[int]) -> list[int]:
@@ -346,7 +400,7 @@ def _prune_invalid_entries(session: Session, selected_ids: list[int]) -> None:
             if not count and record.status == "ok":
                 record.status = "empty"
                 if record.failure_reason is None:
-                    record.failure_reason = "未识别到企业或机构名称表格"
+                    record.failure_reason = NO_TABLE
     session.commit()
 
 
@@ -356,11 +410,24 @@ def _report(
     attachments_fetched: int,
     attachments_deferred: int,
     ai: _AIStats | None = None,
+    rereads: int = 0,
+    rereads_pending: int = 0,
 ) -> ListReport:
     ai = ai or _AIStats()
     if not selected_ids:
         return ListReport(
-            0, 0, 0, {}, {}, [], attachments_fetched, attachments_deferred, ai.tried, ai.found
+            0,
+            0,
+            0,
+            {},
+            {},
+            [],
+            attachments_fetched,
+            attachments_deferred,
+            ai.tried,
+            ai.found,
+            rereads,
+            rereads_pending,
         )
     names = (
         session.scalar(
@@ -427,6 +494,8 @@ def _report(
         attachments_deferred=attachments_deferred,
         ai_tables_tried=ai.tried,
         ai_tables_found=ai.found,
+        rereads=rereads,
+        rereads_pending=rereads_pending,
     )
 
 
@@ -498,6 +567,9 @@ def parse_lists(
             )
         attachments_fetched = 0
         attachments_deferred = 0
+        # 按现在的规则重读一次的（_rereadable）：(文件, 名单分类, 网址, 扩展名, 来源类型)，
+        # 这一轮平常的读完以后再读
+        rereads: list[tuple[Document, ListClassification, str, str, str]] = []
         for doc, info in selected:
             path = urlsplit(doc.url).path.lower()
             direct_extension = path.rsplit(".", 1)[-1] if "." in path.rsplit("/", 1)[-1] else ""
@@ -522,8 +594,17 @@ def parse_lists(
                     else:
                         attachments_fetched += 1
                         _parse_source(
-                            session, doc, doc.url, direct_extension, "detail", info, fetcher
+                            session,
+                            doc,
+                            doc.url,
+                            direct_extension,
+                            "detail",
+                            info,
+                            fetcher,
+                            _ai_picker(ai_client, doc.title, ai_stats),
                         )
+                elif _rereadable(record, direct_extension):
+                    rereads.append((doc, info, doc.url, direct_extension, "detail"))
                 continue
             detail = session.get(DocumentDetail, doc.id)
             if detail is None or detail.status != "ok":
@@ -553,6 +634,8 @@ def parse_lists(
                     fetcher,
                     _ai_picker(ai_client, doc.title, ai_stats),
                 )
+            elif _rereadable(record, "html"):
+                rereads.append((doc, info, source_url, "html", "detail"))
             for attachment in detail.attachments:
                 record = session.scalar(
                     select(ListParse).where(
@@ -560,6 +643,10 @@ def parse_lists(
                     )
                 )
                 if not _should_attempt(record, attachment.extension):
+                    if _rereadable(record, attachment.extension):
+                        rereads.append(
+                            (doc, info, attachment.url, attachment.extension.lower(), "attachment")
+                        )
                     continue
                 downloadable = attachment.extension.lower() in SUPPORTED and _government_url(
                     attachment.url
@@ -579,7 +666,55 @@ def parse_lists(
                     fetcher,
                     _ai_picker(ai_client, doc.title, ai_stats),
                 )
+        reread_count, reread_pending = _reread(session, rereads, fetcher, ai_client, ai_stats)
     finally:
         if owned:
             fetcher.close()
-    return _report(session, selected_ids, attachments_fetched, attachments_deferred, ai_stats)
+    return _report(
+        session,
+        selected_ids,
+        attachments_fetched,
+        attachments_deferred,
+        ai_stats,
+        reread_count,
+        reread_pending,
+    )
+
+
+def _reread(
+    session: Session,
+    rereads: list[tuple[Document, ListClassification, str, str, str]],
+    fetcher: PoliteFetcher,
+    ai_client,
+    ai_stats: _AIStats,
+) -> tuple[int, int]:
+    """按现在的规则重读一次（见 LEGACY_NO_TABLE）：新发的先读，每轮最多 REREAD_LIMIT 份；返回
+    (读了几份, 留到下一轮几份)。详情页本身（来源类型 detail、不是直接链到文件的）在这份文件已经有
+    企业名时不重读：企业名在附件里，详情页上的表格多半是排版用的。"""
+    with_entries = set(
+        session.scalars(
+            select(ListEntry.document_id)
+            .where(ListEntry.document_id.in_({doc.id for doc, *_ in rereads}))
+            .distinct()
+        )
+    )
+    wanted = [
+        item
+        for item in rereads
+        if not (item[4] == "detail" and item[3] == "html" and item[0].id in with_entries)
+    ]
+    wanted.sort(key=lambda item: (item[0].publish_date, item[0].id), reverse=True)
+    for doc, info, url, extension, kind in wanted[:REREAD_LIMIT]:
+        _parse_source(
+            session,
+            doc,
+            url,
+            extension,
+            kind,
+            info,
+            fetcher,
+            _ai_picker(ai_client, doc.title, ai_stats),
+            reread=True,
+        )
+    done = min(len(wanted), REREAD_LIMIT)
+    return done, len(wanted) - done

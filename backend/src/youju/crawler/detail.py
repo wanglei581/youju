@@ -394,6 +394,46 @@ _SITE_BODY_SELECTORS = {
     # 按完整类名匹配：标题 zw-title、发布信息和"【打印】""分享到"所在的 zw-info 是别的元素
     "gdstc.gd.gov.cn": '//*[contains(concat(" ", normalize-space(@class), " "), " zw ")]',
 }
+
+
+def _class_xpath(name: str) -> str:
+    """按完整类名匹配的元素（class 里有这个词，不是只含这几个字母）。"""
+    return f'//*[contains(concat(" ", normalize-space(@class), " "), " {name} ")]'
+
+
+# 只用来取正文的网站正文区（12/08 线上正文夹着"字号""浏览次数""分享到""首页 >""打印本页"
+# "上一篇/下一篇"的 9 个网站，每个网站抽 30 页左右核过）。和上面的不同：找发文机关、文号、发布日期
+# 仍按不用这些规则时选的正文区（_body_node 的 text=False），结果和以前一样——正文区收窄以后，标题
+# 落到"正文前面的字"里，标题里提到的别的文件的文号（"关于废止……〔2021〕38号……的通知"）会被当成
+# 这份文件的文号。网站改版、页面上找不到这里写的元素（或不到 20 字）时，照旧走原来的规则。
+_SITE_TEXT_SELECTORS = {
+    # 广东生态环境厅：通用规则选到 .content（"现在位置"、来源、"【字体：小 中 大】""分享到"）
+    "gdee.gd.gov.cn": '//*[@id="logPanel"]',
+    # 四川商务厅：通用规则选到 .news-detail（标题、来源、浏览量、相关附件、上一篇/下一篇）
+    "swt.sc.gov.cn": _class_xpath("news-d-ct"),
+    # 泰州商务局：.content（"首页 >"、信息来源、浏览次数、"扫一扫"、"打印此页""关闭窗口"）
+    "swj.taizhou.gov.cn": _class_xpath("wzzw-article"),
+    # 舟山生态环境局：电脑版、手机版两份都在页面上，通用规则选到包着两份的外框（正文存了两遍，
+    # 还带"您现在的位置""字号：[大 中 小]"）
+    "zshbj.zhoushan.gov.cn": '//*[@id="div_content"]',
+    # 嘉兴科技局：#zoom 是空的，正文在 .cnt-1 下面不带类名的 div 里；通用规则选到 .content
+    # （"首页 >"、发布日期、访问次数、"打印本页"）
+    "kjj.jiaxing.gov.cn": _class_xpath("cnt-1") + "/div",
+    # 嘉兴发改委：.article（标题、浏览次数、"打印""关闭"）
+    "fzggw.jiaxing.gov.cn": _class_xpath("article-conter"),
+    # 浙江市场监管局：电脑版 .nr_text、手机版 .nr_content，通用规则选到包着两份的 .nr（正文存了
+    # 两遍，带"字体：[大 中 小]"、浏览次数）
+    "zjamr.zj.gov.cn": _class_xpath("nr_text"),
+    # 工信部（电脑版、手机版同一模板）：.cmain（"发文机关""标 题"信息框、发布时间、
+    # "【返回顶部】【关闭窗口】【打印本页】"）
+    "wap.miit.gov.cn": '//*[@id="con_con"]',
+    "www.miit.gov.cn": '//*[@id="con_con"]',
+}
+# 和 _SITE_TEXT_SELECTORS 配套、只在取正文时跳过的块（XPath 相对正文区）
+_SITE_TEXT_JUNK = {
+    # 广东生态环境厅：正文区末尾的"扫一扫在手机打开当前页"二维码块
+    "gdee.gd.gov.cn": './/div[div[@id="qrcode"]]',
+}
 # 防护页：标题和正文前 500 字里有这些字的，整页当成验证码、限流或要开脚本的挡页，不取（D-013）
 _PROTECTION = re.compile(
     r"验证码|人机验证|安全验证|访问过于频繁|异常访问|请开启.{0,12}JavaScript", re.I
@@ -2358,7 +2398,14 @@ def _collect_lines(
     return lines, reached
 
 
-def _body_node(root: etree._Element, host: str | None = None) -> etree._Element | None:
+def _body_node(
+    root: etree._Element, host: str | None = None, *, text: bool = True
+) -> etree._Element | None:
+    """正文区。text=False：找发文机关、文号、发布日期用的范围，不用 _SITE_TEXT_SELECTORS（和加这些
+    规则以前选的一样）。"""
+    site_text = _SITE_TEXT_SELECTORS.get(host or "") if text else None
+    if site_text and (node := _longest(root.xpath(site_text))) is not None:
+        return node
     if host in _SCRIPT_BODY_HOSTS and (node := _script_body_node(root)) is not None:
         return node
     site = _SITE_BODY_SELECTORS.get(host or "")
@@ -2370,6 +2417,12 @@ def _body_node(root: etree._Element, host: str | None = None) -> etree._Element 
         if (node := _longest(root.xpath(selector))) is not None:
             return node
     return _density_body_node(root)
+
+
+def _skipped_blocks(node: etree._Element, host: str, *, text: bool = True) -> frozenset:
+    """正文区里取正文时跳过的块：_SITE_JUNK，取正文时（text）再加 _SITE_TEXT_JUNK。"""
+    paths = [_SITE_JUNK.get(host), _SITE_TEXT_JUNK.get(host) if text else None]
+    return frozenset(e for path in paths if path for e in node.xpath(path))
 
 
 def _longest(nodes: list[etree._Element]) -> etree._Element | None:
@@ -2883,8 +2936,7 @@ def outside_body_lines(html_text: str, url: str) -> list[str] | None:
         for parent in body[0].iterancestors()
     ):
         return []
-    junk = _SITE_JUNK.get(host)
-    skipped = frozenset(node.xpath(junk)) if junk else frozenset()
+    skipped = _skipped_blocks(node, host)
     parts: list[str] = []
 
     def visit(element: etree._Element, inside: bool) -> None:
@@ -3076,6 +3128,8 @@ def parse_detail(html_text: str, url: str) -> DetailResult:
         return DetailResult(failure_reason="防护页或验证码")
     host = (urlsplit(url).hostname or "").lower()
     node = _body_node(root, host)
+    # 找发文机关、文号、发布日期的范围（_SITE_TEXT_SELECTORS 的网站和取正文的不一样，见那里）
+    meta = _body_node(root, host, text=False)
     verified = frozenset(root.xpath(_VERIFIED_BODY)) if needs_body else frozenset()
     if needs_body and (
         node is None or not (node in verified or any(a in verified for a in node.iterancestors()))
@@ -3091,13 +3145,20 @@ def parse_detail(html_text: str, url: str) -> DetailResult:
             failure_reason=None if attachments else "未识别到正文容器",
             page_titles=_page_titles(root),
         )
-    junk = _SITE_JUNK.get(host)
-    lines = _plain_lines(node, (frozenset(node.xpath(junk)) if junk else frozenset()) | dialogs)
+    lines = _plain_lines(node, _skipped_blocks(node, host) | dialogs)
     raw_body = "\n".join(lines)
     # 找发文机关、文号、发布日期的范围：页面上正文节点前面的字（最后 700 字）。按节点所在的位置
     # 截，不按正文第一句在整页文字里第一次出现的地方截（标题在上面重复一遍时会截早，漏掉中间的
-    # 发布信息）；正文不在页面结构里（从页面自带脚本里取的）时用整页前 700 字
-    before = _lines_before(body[0], node, dialogs) if body else None
+    # 发布信息）；正文不在页面结构里（从页面自带脚本里取的）时用整页前 700 字。
+    # 节点按 meta（不用 _SITE_TEXT_SELECTORS 时选的）：找到的和以前一样；没选到时和以前没选到
+    # 正文区时一样，用整页前 700 字、不看正文的行
+    if meta is None:
+        meta_lines = []
+    elif meta is node and host not in _SITE_TEXT_JUNK:
+        meta_lines = lines
+    else:
+        meta_lines = _plain_lines(meta, _skipped_blocks(meta, host, text=False) | dialogs)
+    before = _lines_before(body[0], meta, dialogs) if body and meta is not None else None
     prefix = "\n".join(before)[-700:] if before is not None else plain[:700]
     attachments = _attachments(root, url)
     # PDF-only 页面只有下载入口，HTML 正文为空；仍保留附件题录。
@@ -3110,8 +3171,8 @@ def parse_detail(html_text: str, url: str) -> DetailResult:
     return DetailResult(
         body_text=redact_sensitive(raw_body),
         raw_body=raw_body,
-        issuer=_issuer(lines, root, prefix),
-        doc_number=_doc_number(lines, root, prefix),
+        issuer=_issuer(meta_lines, root, prefix),
+        doc_number=_doc_number(meta_lines, root, prefix),
         publish_date=_publish_date(root, prefix),
         attachments=attachments,
         failure_reason=None if raw_body or attachments else "未识别到正文或附件",

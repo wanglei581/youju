@@ -36,6 +36,34 @@ _NAME_HEADERS_EXACT = (
     "获奖企业",
     "入选企业",
 )
+# 第二遍才认的名称列表头（12/08 线上读不出的名单里看到的写法）：平台、基地、项目类名单写的是
+# 依托、牵头、建设、承担的单位，比赛、评选类写的是参赛的单位。只在原有表头一条也没抽到时才用
+# （_parse_bounded_rows：先按原来的规则读，读得出的结果不变），抽出来的同样要过机构名称规则。
+# 不收"推荐单位""主管部门""所在单位"：推荐的、主管的是政府部门，所在单位是个人名单里人的单位
+_NAME_HEADERS_MORE = (
+    "依托单位",
+    "牵头单位",
+    "建设单位",
+    "承担单位",
+    "项目单位",
+    "业主单位",
+    "运营单位",
+    "申请单位",
+    "发榜单位",
+    "揭榜单位",
+    "申报主体",
+    "运营主体",
+    "实施主体",
+    "参赛单位",
+    "参赛企业",
+    "申请人名称",
+    "法人名称",
+    "服务商名称",
+    "事务所名称",
+    "社会组织名称",
+)
+# 第二遍整格相等才认的：别的列名里也常有这几个字（"开户银行名称"是企业的开户行）
+_NAME_HEADERS_MORE_EXACT = ("银行名称", "保险机构", "机构")
 _CODE_HEADERS = ("统一社会信用代码", "统一信用代码", "社会信用代码")
 _REGION_HEADERS = ("所在地", "注册地", "所属地区", "所属区市", "地区", "地市", "区县", "所属区县")
 _PERSON_HEADERS = ("联系人", "法定代表人", "负责人", "姓名", "电话", "身份证", "手机号", "银行账号")
@@ -43,6 +71,22 @@ _MAX_ROWS = 100_000
 _MAX_COLUMNS = 256
 _MAX_CELLS = 1_000_000
 _MAX_TEXT_CHARS = 8 * 1024 * 1024
+# .xlsx 一份文件最多看这么多格（含每行末尾的空白格）。WPS 导出的表常给每行末尾的空白格也带上格式，
+# 读出来一行一万多格、只有前几格有字；有的还带着一百多万个空行（12/08 线上读不出的名单里，福建
+# 工信厅两份中试平台名单每行 16367 格、有字的 4 格；单项冠军名单 104 万行、有字的 85 行、原始格
+# 137 万个、0.6 秒读完）。这种表按去掉末尾空白格、空行以后的样子算预算（_TableBudget trim）；
+# 原始格数另有这个上限，免得每行都很宽的文件拖住整批解析（2000 万格本机约 2 秒）
+_MAX_RAW_CELLS = 20_000_000
+# 以前按原始格数算预算、因此没读的 .xlsx 记的是这句（service 按它重读一次）；去掉空白格以后
+# 仍超的记下面两句，和它不一样
+OVER_BUDGET = "暂不支持超过安全解析预算的表格（行列或单元格过多）"
+_OVER_BUDGET_TRIMMED = "暂不支持超过安全解析预算的表格（去掉空白格后行列或单元格仍过多）"
+_OVER_RAW = "暂不支持超过安全解析预算的表格（空白格过多）"
+
+
+def _blank(value: object) -> bool:
+    """空白格：没有值，或只有空白字符（和 _cell 读成空字符串的一样）。"""
+    return value is None or (isinstance(value, str) and not value.strip())
 
 
 @dataclass
@@ -51,14 +95,31 @@ class _TableBudget:
     rows: int = 0
     cells: int = 0
     text_chars: int = 0
+    raw_cells: int = 0
 
-    def read(self, rows: Iterable[list[object] | tuple[object, ...]]) -> list[list[object]]:
+    def read(
+        self, rows: Iterable[list[object] | tuple[object, ...]], *, trim: bool = False
+    ) -> list[list[object]]:
+        """trim（只给 .xlsx 用）：每行去掉末尾的空白格、整行空白的不要，再按剩下的算预算；
+        原始格数另按 _MAX_RAW_CELLS 限。空白格和空行不影响抽取（_rule_entries、_picked_entries
+        本来就跳过），所以读得出的结果不变，只是不再因为它们整份不读。PDF 不用：pdf_sandbox 里按
+        原始格数先算一遍预算、超了就截在那一行，这里要用同样的数法才能照样报错。"""
         result = []
         for row in rows:
+            if trim:
+                self.raw_cells += len(row)
+                if self.raw_cells > _MAX_RAW_CELLS:
+                    raise ValueError(_OVER_RAW)
+                end = len(row)
+                while end and _blank(row[end - 1]):
+                    end -= 1
+                if not end:
+                    continue
+                row = row[:end]
             self.rows += 1
             self.cells += len(row)
             if len(row) > _MAX_COLUMNS or self.rows > _MAX_ROWS or self.cells > _MAX_CELLS:
-                raise ValueError("暂不支持超过安全解析预算的表格（行列或单元格过多）")
+                raise ValueError(_OVER_BUDGET_TRIMMED if trim else OVER_BUDGET)
             self.text_chars += sum(len(str(value)) for value in row if value is not None)
             if self.text_chars > _MAX_TEXT_CHARS:
                 raise ValueError("暂不支持超过安全解析预算的表格（文字过多）")
@@ -134,20 +195,25 @@ def parse_table_rows(
     pick_name_column: NameColumnPicker | None = None,
     *,
     _budget: _TableBudget | None = None,
+    _trim: bool = False,
 ) -> list[ParsedEntry]:
     """仅在明确的企业/机构名称表头之下抽取，避免把人员名单误收。
 
-    规则一条也没抽到、又传了 pick_name_column 时，请 AI 认出名称列再抽（见 youju.ai.tables）；
-    抽出的名称同样要通过机构名称规则。
+    原有表头一条也没抽到时，再按 _NAME_HEADERS_MORE 找一遍；还没有、又传了 pick_name_column 时，
+    请 AI 认出名称列再抽（见 youju.ai.tables）；抽出的名称同样要通过机构名称规则。
+    _trim：按去掉空白格以后的样子算预算（只给 .xlsx 用，见 _TableBudget.read）。
     """
-    materialized = (_budget or _TableBudget()).read(rows)
+    materialized = (_budget or _TableBudget()).read(rows, trim=_trim)
     return _parse_bounded_rows(materialized, pick_name_column)
 
 
 def _parse_bounded_rows(
     materialized: list[list[object]], pick_name_column: NameColumnPicker | None
 ) -> list[ParsedEntry]:
-    output = _rule_entries(materialized)
+    # 先照原来的表头读：读得出的结果和以前一样，第二遍只补原来一条也没读出的表
+    output = _rule_entries(materialized) or _rule_entries(
+        materialized, _NAME_HEADERS_MORE, _NAME_HEADERS_MORE_EXACT
+    )
     if output or pick_name_column is None:
         return output
     return _picked_entries(materialized, pick_name_column)
@@ -186,14 +252,18 @@ def _picked_entries(rows: list[list[object]], pick: NameColumnPicker) -> list[Pa
     return output
 
 
-def _rule_entries(rows: list[list[object]]) -> list[ParsedEntry]:
+def _rule_entries(
+    rows: list[list[object]],
+    terms: tuple[str, ...] = _NAME_HEADERS,
+    exact: tuple[str, ...] = _NAME_HEADERS_EXACT,
+) -> list[ParsedEntry]:
     output: list[ParsedEntry] = []
     headers: list[str] | None = None
     indices: tuple[int, int | None, int | None, int | None] | None = None
     for row in rows:
         cells = [_cell(value) for value in row]
         current = [normalize_name(value) for value in cells]
-        name_index = _header_index(current, _NAME_HEADERS, _NAME_HEADERS_EXACT)
+        name_index = _header_index(current, terms, exact)
         if name_index is not None:
             headers = current
             indices = (
@@ -351,6 +421,82 @@ def _word97_entries(
     return entries
 
 
+def _sheet_entries(
+    data: bytes, extension: str, pick_name_column: NameColumnPicker | None, budget: _TableBudget
+) -> list[ParsedEntry]:
+    """.xlsx、.xls、.et 按文件内容读：zip 包按 .xlsx 读（openpyxl），OLE 复合文档按 Excel 97
+    二进制读（xlrd；金山 WPS 表格的 .et 也是这种，12/08 起读）。扩展名和内容对不上的（.xls 其实是
+    .xlsx，或反过来）照内容读。都不是的：.et 记"暂不支持"（不再重试），.xlsx、.xls 和以前一样交给
+    扩展名对应的读法报错。"""
+    if data.startswith(b"PK"):
+        return _xlsx_entries(data, pick_name_column, budget)
+    if doc97.is_ole(data):
+        return _xls_entries(data, extension, pick_name_column, budget)
+    if extension == "et":
+        # 带括号说明：和以前记的原话（service.LEGACY_UNSUPPORTED）区分开，补读一次以后不再重试
+        raise ValueError("暂不支持旧版或专有格式（不是 Excel 表格）")
+    if extension == "xlsx":
+        return _xlsx_entries(data, pick_name_column, budget)
+    return _xls_entries(data, extension, pick_name_column, budget)
+
+
+def _xlsx_entries(
+    data: bytes, pick_name_column: NameColumnPicker | None, budget: _TableBudget
+) -> list[ParsedEntry]:
+    _check_zip(data)
+    entries: list[ParsedEntry] = []
+    workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    try:
+        for sheet in workbook.worksheets:
+            # dimension 可缺失或不准确。重置后缺失行为空，不按声明宽度补齐矩阵，
+            # 也不因过小声明漏掉真实数据；实际行、列仍由共享预算拒绝（去掉空白格以后算，
+            # 见 _TableBudget.read）。
+            sheet.reset_dimensions()
+            entries.extend(
+                parse_table_rows(
+                    sheet.iter_rows(values_only=True),
+                    pick_name_column,
+                    _budget=budget,
+                    _trim=True,
+                )
+            )
+    finally:
+        workbook.close()
+    return entries
+
+
+def _xls_entries(
+    data: bytes, extension: str, pick_name_column: NameColumnPicker | None, budget: _TableBudget
+) -> list[ParsedEntry]:
+    try:
+        workbook = xlrd.open_workbook(file_contents=data, on_demand=True, ragged_rows=True)
+    except xlrd.XLRDError as exc:
+        if extension == "et" and doc97.is_ole(data):
+            # OLE 文件里没有 Excel 97 的工作簿（更早的 WPS 表格格式等）：文件不会变，不再重试
+            raise ValueError("暂不支持旧版或专有格式（不是 Excel 97 表格）") from exc
+        raise
+    entries: list[ParsedEntry] = []
+    try:
+        # sheets() 会同时加载全部工作表；ragged_rows 防止稀疏短行补齐到最宽列。
+        for index in range(workbook.nsheets):
+            sheet = workbook.sheet_by_index(index)
+            try:
+                if sheet.ncols > _MAX_COLUMNS or sheet.nrows > _MAX_ROWS:
+                    raise ValueError("暂不支持超过安全解析预算的表格（声明行列过多）")
+                entries.extend(
+                    parse_table_rows(
+                        (sheet.row_values(i) for i in range(sheet.nrows)),
+                        pick_name_column,
+                        _budget=budget,
+                    )
+                )
+            finally:
+                workbook.unload_sheet(index)
+    finally:
+        workbook.release_resources()
+    return entries
+
+
 def _read_pdf(data: bytes) -> dict:
     """在限内存、限时的子进程里读 PDF 的表格（pdf_sandbox）：前 MAX_PDF_PAGES 页的表格、有没有字。
     解压后太大、压缩方式不支持、超时、超内存、读出的太多，记"暂不支持这份 PDF（原因）"，不再重试；
@@ -374,7 +520,7 @@ def _read_pdf(data: bytes) -> dict:
 
 
 def parse_attachment(data: bytes, extension: str) -> list[ParsedEntry]:
-    """支持可读取表格的 PDF/XLSX/XLS/DOCX/DOC/WPS（Word 97 二进制）；ET、OFD 和扫描件留失败原因。"""
+    """支持可读取表格的 PDF/XLSX/XLS/ET/DOCX/DOC/WPS（Word 97 二进制）；OFD 和扫描件留失败原因。"""
     return parse_attachment_result(data, extension).entries
 
 
@@ -400,46 +546,15 @@ def parse_attachment_result(
             reason = f"；{failure_reason}" if failure_reason else ""
             raise ValueError(f"暂不支持扫描件{reason}")
         entries.extend(_parse_bounded_rows(rows, pick_name_column))
-    elif extension == "xlsx":
-        _check_zip(data)
-        workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
-        try:
-            for sheet in workbook.worksheets:
-                # dimension 可缺失或不准确。重置后缺失行为空，不按声明宽度补齐矩阵，
-                # 也不因过小声明漏掉真实数据；实际行、列仍由共享预算拒绝。
-                sheet.reset_dimensions()
-                entries.extend(
-                    parse_table_rows(
-                        sheet.iter_rows(values_only=True), pick_name_column, _budget=budget
-                    )
-                )
-        finally:
-            workbook.close()
-    elif extension == "xls":
-        workbook = xlrd.open_workbook(file_contents=data, on_demand=True, ragged_rows=True)
-        try:
-            # sheets() 会同时加载全部工作表；ragged_rows 防止稀疏短行补齐到最宽列。
-            for index in range(workbook.nsheets):
-                sheet = workbook.sheet_by_index(index)
-                try:
-                    if sheet.ncols > _MAX_COLUMNS or sheet.nrows > _MAX_ROWS:
-                        raise ValueError("暂不支持超过安全解析预算的表格（声明行列过多）")
-                    entries.extend(
-                        parse_table_rows(
-                            (sheet.row_values(i) for i in range(sheet.nrows)),
-                            pick_name_column,
-                            _budget=budget,
-                        )
-                    )
-                finally:
-                    workbook.unload_sheet(index)
-        finally:
-            workbook.release_resources()
+    elif extension in {"xlsx", "xls", "et"}:
+        entries.extend(_sheet_entries(data, extension, pick_name_column, budget))
     elif extension == "docx":
-        entries.extend(_docx_entries(data, pick_name_column, budget))
+        # 存成 .docx 的 Word 97 二进制（12/08 线上有）按 .doc 读
+        reader = _word97_entries if doc97.is_ole(data) else _docx_entries
+        entries.extend(reader(data, pick_name_column, budget))
     elif extension in {"doc", "wps"}:
         entries.extend(_word97_entries(data, pick_name_column, budget))
-    elif extension in {"et", "ofd"}:
+    elif extension == "ofd":
         raise ValueError("暂不支持旧版或专有格式")
     else:
         raise ValueError("暂不支持此附件格式")
