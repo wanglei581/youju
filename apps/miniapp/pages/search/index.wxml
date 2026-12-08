@@ -3,7 +3,7 @@
   <view class="search-row">
     <view class="search-box">
       <t-icon name="search" size="34rpx" color="#4E5969" />
-      <input class="search-input" value="{{q}}" placeholder="搜申报通知、名单、政策或文号" confirm-type="search" bindinput="onInput" aria-label="搜索关键词" />
+      <input class="search-input" value="{{q}}" maxlength="{{qMax}}" placeholder="搜申报通知、名单、政策或文号" confirm-type="search" bindinput="onInput" aria-label="搜索关键词" />
       <view wx:if="{{q}}" class="clear" bindtap="clearQ" aria-role="button" aria-label="清空"><t-icon name="close" size="20rpx" color="#FFFFFF" /></view>
     </view>
     <text class="cancel" bindtap="cancel">取消</text>

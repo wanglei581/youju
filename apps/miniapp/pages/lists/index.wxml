@@ -8,7 +8,8 @@
   <view class="sub">只查科技、工信等部门公开发布的认定、立项名单</view>
   <view class="search">
     <t-icon name="search" size="36rpx" color="#86909C" />
-    <input class="search-input" value="{{name}}" placeholder="输入企业全称" confirm-type="search" bindinput="onInput" bindconfirm="query" aria-label="企业全称" />
+    <!-- 最多 100 个字，和服务端查名单的上限一致（12/08 走查） -->
+    <input class="search-input" value="{{name}}" maxlength="100" placeholder="输入企业全称" confirm-type="search" bindinput="onInput" bindconfirm="query" aria-label="企业全称" />
     <view class="search-btn" bindtap="query">查询</view>
   </view>
 </view>
