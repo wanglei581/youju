@@ -112,7 +112,7 @@ test('读数据（HTTPS）：每次最多等 15 秒，超时就再发一次、�
   assert.equal(r.at, 30000);
 });
 
-test('读数据（HTTPS）：网关 502/503/504、没连上也只在 30 秒里按 1.5、3、5、8、10 秒的间隔重试；404 等不重试', async () => {
+test('读数据（HTTPS）：网关 502/503/504、没连上也只在 30 秒里按 1.5、3、5、8、10 秒的间隔重试，剩下不到 1 秒时那次按 1 秒等；404 等不重试', async () => {
   let s = retryApi(Array.from({ length: 20 }, () => ({ after: 0, code: 503 })));
   let r = await outcome(s, (api) => api.request('/api/v1/calendar'));
   assert.equal(r.error.status, 503);
@@ -120,6 +120,13 @@ test('读数据（HTTPS）：网关 502/503/504、没连上也只在 30 秒里�
   // 最后一次只剩 2.5 秒
   assert.equal(s.timeouts().at(-1), 2500);
   assert.equal(r.at, 27500);
+  // 第 5 次 2 秒后才回 503，第 6 次在 29.5 秒发出、只剩 0.5 秒：按 1 秒等，不发只等几百毫秒的请求
+  s = retryApi([...Array.from({ length: 4 }, () => ({ after: 0, code: 503 })), { after: 2000, code: 503 }, null]);
+  r = await outcome(s, (api) => api.request('/api/v1/calendar'));
+  assert.equal(r.error && r.error.timeout, true);
+  assert.deepEqual(s.at(), [0, 1500, 4500, 9500, 17500, 29500]);
+  assert.equal(s.timeouts().at(-1), 1000);
+  assert.equal(r.at, 30500);
   s = retryApi([{ after: 100, code: 502 }, { after: 100, fail: true }, { after: 100, code: 200 }]);
   r = await outcome(s, (api) => api.request('/api/v1/calendar'));
   assert.deepEqual(r.value, { ok: 1 });
