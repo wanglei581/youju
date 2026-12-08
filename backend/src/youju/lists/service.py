@@ -68,8 +68,8 @@ _PROTECTED = re.compile(r"验证码|人机验证|安全验证|访问过于频繁
 # 回复只有几十个字节）：是暂时的，按抓取失败记、过 6 小时再试，这一轮也不再向这个网站下载（见
 # _fetch）。以前和验证码页一样记"暂不支持防护页或验证码"、不再重试，这样记下的重读一次
 # （_rereadable）。只认很短的回复（_THROTTLE_MAX_CHARS 字以内），而且整个回复里没有验证码这类字
-# （_NOT_THROTTLE）；长网页里带这几个字的和以前一样按防护页记。很短的回复找这些字（限流、验证码）
-# 时整段都看，长的和以前一样只看前 1000 字
+# （_NOT_THROTTLE）；长网页里带这几个字的和以前一样按防护页记。这些字和以前一样看前 1000 字；很短
+# 的回复在 1000 字以后才有的，先照常读，一条也没读出再按整段算（见 _blocked：main 读得出的照旧读出）
 _THROTTLED = re.compile(r"访问过于频繁")
 _NOT_THROTTLE = re.compile(r"验证码|人机验证|安全验证|异常访问")
 _THROTTLE_MAX_CHARS = 2000
@@ -237,6 +237,31 @@ def _fetch(fetcher: PoliteFetcher, url: str, paused: set[str] | None) -> FetchRe
     return fetcher.fetch(url)
 
 
+def _blocked(part: str, text: str) -> str | None:
+    """回复 text 的 part（前 1000 字，或很短的回复整段）里有限流、验证这类字（_PROTECTED）时记什么：
+    很短的"访问过于频繁"回复（整段没有验证码这类字）按被限流（THROTTLED_REASON），别的按验证页
+    （PROTECTED）；没有这些字的返回 None。"""
+    if not _PROTECTED.search(part):
+        return None
+    if (
+        len(text) <= _THROTTLE_MAX_CHARS
+        and _THROTTLED.search(part)
+        and not _NOT_THROTTLE.search(text)
+    ):
+        return THROTTLED_REASON
+    return PROTECTED
+
+
+def _pause(paused: set[str] | None, urls: tuple[str, ...], why: str) -> None:
+    """这一轮不再向这些网址的网站下载（见 _fetch）：网址本身和跳转以后的都算。"""
+    if paused is None:
+        return
+    hosts = {_host(url) for url in urls} - paused
+    if hosts:
+        paused.update(hosts)
+        log.warning("名单：%s 回了%s，这一轮不再向它下载", "、".join(sorted(hosts)), why)
+
+
 def _save(
     session: Session,
     doc: Document,
@@ -369,14 +394,37 @@ def _parse_source(
     if len(response.content) > MAX_RESPONSE_BYTES:
         _save(session, doc, url, kind, classification, None, "文件超过20MB", reread=reread)
         return True
-    short = len(response.text) <= _THROTTLE_MAX_CHARS
-    head = response.text if short else response.text[:1000]
-    if short and _THROTTLED.search(head) and not _NOT_THROTTLE.search(head):
-        if paused is not None:
-            hosts = {_host(url), _host(response.final_url or url)} - paused
-            if hosts:
-                paused.update(hosts)
-                log.warning("名单：%s 回了访问过于频繁，这一轮不再下载", "、".join(sorted(hosts)))
+    # 被限流、验证页（_blocked）：前 1000 字里有这些字的和以前一样不读；很短的回复这些字在 1000 字
+    # 以后才有的，先照常读，一条也没读出再按整段算
+    text = response.text
+    blocked = _blocked(text[:1000], text)
+    entries: list[ParsedEntry] | None = None
+    failure = partial_reason = None
+    if blocked is None:
+        try:
+            actual_extension = (
+                "pdf"
+                if extension == "html" and response.content.startswith(b"%PDF-")
+                else extension
+            )
+            if actual_extension == "html":
+                entries = parse_html_tables(text, pick)
+            else:
+                result = parse_attachment_result(response.content, actual_extension, pick)
+                entries, partial_reason = result.entries, result.failure_reason
+        except Exception as exc:  # noqa: BLE001 - 损坏的外部附件不能中断整批回填
+            # PDF 在子进程里读（pdf_sandbox）：出错时记子进程里那个异常的类名，和以前在本进程里
+            # 读一样
+            name = exc.error if isinstance(exc, pdf_sandbox.Failed) else None
+            failure = (
+                str(exc)
+                if isinstance(exc, ValueError) and str(exc).startswith("暂不支持")
+                else f"解析失败：{name or exc.__class__.__name__}"
+            )
+        if not entries and len(text) <= _THROTTLE_MAX_CHARS:
+            blocked = _blocked(text, text)
+    if blocked == THROTTLED_REASON:
+        _pause(paused, (url, response.final_url or url), "访问过于频繁")
         _save(
             session,
             doc,
@@ -389,38 +437,23 @@ def _parse_source(
             transient=True,
         )
         return True
-    try:
-        partial_reason = None
-        if _PROTECTED.search(head):
-            raise ValueError(PROTECTED)
-        actual_extension = (
-            "pdf" if extension == "html" and response.content.startswith(b"%PDF-") else extension
-        )
-        if actual_extension == "html":
-            entries = parse_html_tables(response.text, pick)
-        else:
-            result = parse_attachment_result(response.content, actual_extension, pick)
-            entries, partial_reason = result.entries, result.failure_reason
-    except Exception as exc:  # noqa: BLE001 - 损坏的外部附件不能中断整批回填
-        # PDF 在子进程里读（pdf_sandbox）：出错时记子进程里那个异常的类名，和以前在本进程里读一样
-        name = exc.error if isinstance(exc, pdf_sandbox.Failed) else None
-        reason = (
-            str(exc)
-            if isinstance(exc, ValueError) and str(exc).startswith("暂不支持")
-            else f"解析失败：{name or exc.__class__.__name__}"
-        )
-        _save(session, doc, url, kind, classification, None, reason, reread=reread)
-    else:
-        _save(
-            session,
-            doc,
-            url,
-            kind,
-            classification,
-            entries,
-            partial_reason=partial_reason,
-            reread=reread,
-        )
+    if blocked == PROTECTED:
+        # 重读时回验证页：可能是嫌太快才要验证，这一轮不再向这个网站重读，没读的留到下一轮。平常读的
+        # 不停：有的网站页面模板里就带这几个字，停了这个网站的别的名单就一直读不到
+        if reread:
+            _pause(paused, (url, response.final_url or url), "验证页")
+        entries, failure, partial_reason = None, PROTECTED, None
+    _save(
+        session,
+        doc,
+        url,
+        kind,
+        classification,
+        entries,
+        failure,
+        partial_reason=partial_reason,
+        reread=reread,
+    )
     return True
 
 

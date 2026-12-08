@@ -341,3 +341,20 @@ def test_image_only_site_text_box_still_counts(media, monkeypatch) -> None:
     _without_site_text(monkeypatch)
     assert parse_detail(page, url) == result
     assert outside_body_lines(page, url) == lines
+
+
+@pytest.mark.parametrize("host", sorted(PAGES))
+def test_page_without_old_body_node_is_left_as_before(host, monkeypatch) -> None:
+    """原来就找不到正文区（_body_node 是 None）的页面不用规则里的框，和以前一样：图解页这类正文是
+    一张图的，框里只剩一行"政策原文：网址"，不能当正文（独立审阅 12/08 第四轮，样本是嘉兴发改委
+    的一页）。"""
+    url = f"https://{host}/art/2026/12/4/art_7.html"
+    page = _page(host)
+    monkeypatch.setattr(detail, "_body_node", lambda root, site: None)
+    result = parse_detail(page, url)
+    assert result.body_text == ""
+    lines = outside_body_lines(page, url)
+    assert lines is None
+    _without_site_text(monkeypatch)
+    assert parse_detail(page, url) == result
+    assert outside_body_lines(page, url) == lines

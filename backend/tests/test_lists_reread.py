@@ -249,6 +249,80 @@ def test_second_pass_new_table_header(monkeypatch) -> None:
     assert _names(sections) == ["示例甲科技有限公司", "示例丙材料有限公司"]
 
 
+def test_second_pass_repeated_header_and_page_fragments(monkeypatch) -> None:
+    """和当前表头一模一样的行（分批的表每段重复的表头，不带"序号"）照旧按它读；PDF 续页开头只剩
+    "保险机构"这种类别字的一行（上一页没完的一行，下面几行这一列没有机构名称）不当新表头；带
+    "序号"格的行总是表头，哪怕原来的名称列上恰好是过得了机构名称规则的"推荐机构"（agy 审阅 12/08
+    第五轮）。"""
+    repeated = [
+        ["项目", "承担单位"],
+        ["示例项目", "示例甲研究院"],
+        ["项目", "承担单位"],
+        ["示例项目", "示例乙大学"],
+    ]
+    assert _names(repeated) == ["示例甲研究院", "示例乙大学"]
+    for fragment in (["", "保险机构"], ["", "", "保险机构"]):
+        tables = [
+            [["承担单位", "类别"], ["示例甲研究院", "高校"]],
+            [fragment, ["示例乙大学", "高校"]],
+        ]
+        monkeypatch.setattr(
+            parser,
+            "_read_pdf",
+            lambda data, tables=tables: {"pages": 2, "tables": tables, "has_text": True},
+        )
+        assert [e.name for e in parse_attachment(b"%PDF-1.7 sample", "pdf")] == [
+            "示例甲研究院",
+            "示例乙大学",
+        ]
+    sub_header = [
+        ["序号", "项目", "承担单位"],
+        ["1", "示例项目", "示例甲研究院"],
+        ["序号", "依托单位", "推荐机构"],
+        ["1", "示例乙大学", "示例丙研究院"],
+    ]
+    assert _names(sub_header) == ["示例甲研究院", "示例乙大学"]
+    # 读出企业以后，原来的名称列上不是机构名称、别的格像表头的行：分不清是另起的表头还是数据行，
+    # 这张表后面先不读（宁可少读，不读错，同上面的 sections）
+    ambiguous = [
+        ["承担单位", "类别"],
+        ["示例甲研究院", "高校"],
+        ["示例市某某局", "保险机构"],
+        ["示例乙大学", "高校"],
+    ]
+    assert _names(ambiguous) == ["示例甲研究院"]
+
+
+def test_second_pass_stops_at_another_tables_header(monkeypatch) -> None:
+    """带"序号"格、没有第二遍名称列的行是别的表的表头：PDF 后面一张表的列是"所在单位"（个人名单
+    里人的单位）时，不接着用前一张表的名称列读，到下一个拿得准的表头为止（独立审阅 12/08 第四轮：
+    一份 PDF 读出的 21 条里 18 条是后两张表的"所在单位"）。"""
+    tables = [
+        [["序号", "基地名称", "依托单位"], ["1", "示例实训基地", "示例甲职业技术学院"]],
+        [["序号", "工作室名称", "所在单位"], ["1", "示例某某工作室", "示例乙电器有限公司"]],
+        [["2", "示例某某工作室", "示例丙技师学院"]],
+        [["序号", "平台名称", "依托单位"], ["1", "示例平台", "示例丁研究院"]],
+    ]
+    monkeypatch.setattr(
+        parser, "_read_pdf", lambda data: {"pages": 3, "tables": tables, "has_text": True}
+    )
+    assert [e.name for e in parse_attachment(b"%PDF-1.7 sample", "pdf")] == [
+        "示例甲职业技术学院",
+        "示例丁研究院",
+    ]
+    # 同一张表里另起的小表也一样
+    sub_tables = [
+        ["序号", "基地名称", "依托单位"],
+        ["1", "示例实训基地", "示例甲职业技术学院"],
+        ["序号", "工作室名称", "所在单位"],
+        ["1", "示例某某工作室", "示例乙电器有限公司"],
+    ]
+    assert _names(sub_tables) == ["示例甲职业技术学院"]
+    # 只有整格就是"序号"的才算表头行：备注里写着"原序号3"的数据行照常读
+    remarks = [["承担单位", "备注"], ["示例甲研究院", "原序号3"], ["示例乙大学", ""]]
+    assert _names(remarks) == ["示例甲研究院", "示例乙大学"]
+
+
 def _wide_xlsx(rows: list[list[object]], width: int = 16_000, blank_rows: int = 0) -> bytes:
     """WPS 导出的样子：每行末尾很远处有一个带格式的空格子，后面还可以跟一串带格式的空行。"""
     workbook = Workbook()
@@ -690,17 +764,49 @@ def test_only_short_throttle_replies_count(session) -> None:
     record = session.query(ListParse).filter_by(document_id=document.id).one()
     assert (record.status, record.entry_count) == ("ok", 1)
 
-    # 很短，"访问过于频繁"在后半段：也按被限流记（很短的回复整段都看；agy 审阅 12/08）
+    # 很短，"访问过于频繁"在后半段、一条也没读出：也按被限流记、这一轮停站（很短的回复读不出时
+    # 整段都看；agy 审阅 12/08）
     throttle_late = "https://kjt.example.gov.cn/files/2026-j.xlsx"
     document = _direct_list(session, throttle_late, date(2026, 11, 5))
+    after = "https://kjt.example.gov.cn/files/2026-k.xlsx"
+    _direct_list(session, after, date(2026, 11, 5))
     text = "<p>示例</p>" * 120 + "<div>访问过于频繁，请稍后再试</div>"
     assert 1000 < len(text) <= 2000
     fake.responses[throttle_late] = FetchResult(
         throttle_late, "ok", final_url=throttle_late, text=text
     )
+    fake.responses[after] = _ok(after, _PROJECTS)
     parse_lists(session, fetcher=fake)
     record = session.query(ListParse).filter_by(document_id=document.id).one()
     assert (record.status, record.failure_reason) == ("failed", THROTTLED_REASON)
+    assert fake.calls[-1] == throttle_late
+    assert after not in fake.calls
+
+
+def test_late_block_words_in_a_short_page_are_read_like_main(session) -> None:
+    """很短的回复里验证码、"访问过于频繁"这类字在 1000 字以后才有的：先照常读（main 只看前 1000
+    字），读得出的照旧读出、也不停站（独立审阅 12/08 第四轮）。"""
+    table = (
+        "<table><tr><td>序号</td><td>单位名称</td></tr>"
+        "<tr><td>1</td><td>示例乙材料有限公司</td></tr></table>"
+    )
+    pages = {}
+    for number, words in enumerate(("请输入验证码", "访问过于频繁，请稍后再试")):
+        page = f"https://kjt.example.gov.cn/art/2026/11/2/art_late{number}.html"
+        text = f"<html><body>{table}{'<p>示例</p>' * 110}<p>{words}</p></body></html>"
+        assert text.index(words) > 1000 and len(text) <= 2000
+        attachment = f"https://kjt.example.gov.cn/files/2026-late{number}.xlsx"
+        _notice(session, page, attachment, attachment_record=("ok", None))
+        pages[page] = FetchResult(page, "ok", final_url=page, text=text)
+    after = "https://kjt.example.gov.cn/files/2026-late-after.xlsx"
+    _direct_list(session, after, date(2026, 11, 2))
+    fake = FakeFetcher({**pages, after: _ok(after, _PROJECTS)})
+
+    parse_lists(session, fetcher=fake)
+    assert fake.calls == [*pages, after]
+    for page in pages:
+        record = session.query(ListParse).filter_by(source_url=page).one()
+        assert (record.status, record.entry_count) == ("ok", 1)
 
 
 def test_reread_throttled_again_is_retried_later(session) -> None:
@@ -824,6 +930,61 @@ def test_throttled_site_is_paused_for_the_round(session) -> None:
     assert (report.rereads, report.rereads_pending) == (1, 0)
 
 
+def test_throttle_after_a_redirect_pauses_both_sites(session) -> None:
+    """跳转到别的网站以后才回"访问过于频繁"：网址本身的网站和跳转后的网站这一轮都不再去，没读的
+    算在"待下次"里（独立审阅 12/08 第四轮）。"""
+    start = "https://jxt.example.gov.cn/files/2026-r1.xlsx"
+    landed = "https://kjt.example.gov.cn/files/real.xlsx"
+    same_start = "https://jxt.example.gov.cn/files/2026-r2.xlsx"
+    same_landed = "https://kjt.example.gov.cn/files/2026-r3.xlsx"
+    other = "https://fgw.example.gov.cn/files/2026-r4.xlsx"
+    for url in (start, same_start, same_landed, other):
+        _direct_list(session, url, date(2026, 11, 2))
+    fake = FakeFetcher(
+        {
+            start: FetchResult(start, "ok", final_url=landed, text="访问过于频繁，请稍后再试"),
+            same_start: _ok(same_start, _PROJECTS),
+            same_landed: _ok(same_landed, _PROJECTS),
+            other: _ok(other, _PROJECTS),
+        }
+    )
+
+    report = parse_lists(session, fetcher=fake)
+    assert fake.calls == [start, other]
+    assert (report.attachments_fetched, report.attachments_deferred) == (2, 2)
+
+
+def test_reread_blocked_by_a_check_page_pauses_the_site(session) -> None:
+    """重读时网站回验证页（可能是嫌太快才要验证）：这一轮不再向这个网站重读，没读的留到下一轮；
+    平常读的回验证页不停站（有的网站页面模板里就带这几个字）（独立审阅 12/08 第四轮）。"""
+    newer = "https://kjt.example.gov.cn/files/2026-v1.xlsx"
+    older = "https://kjt.example.gov.cn/files/2026-v2.xlsx"
+    _direct_list(session, newer, date(2026, 11, 3), "unsupported", LEGACY_PROTECTED)
+    waiting = _direct_list(session, older, date(2026, 11, 2), "unsupported", LEGACY_PROTECTED)
+    check = "<title>安全验证</title>请输入验证码"
+    fake = FakeFetcher(
+        {newer: FetchResult(newer, "ok", final_url=newer, text=check), older: _ok(older, _PROJECTS)}
+    )
+
+    report = parse_lists(session, fetcher=fake)
+    assert fake.calls == [newer]
+    assert (report.rereads, report.rereads_pending) == (1, 1)
+    record = session.query(ListParse).filter_by(document_id=waiting.id).one()
+    assert (record.status, record.failure_reason) == ("unsupported", LEGACY_PROTECTED)
+    report = parse_lists(session, fetcher=fake)
+    assert fake.calls == [newer, older]
+    assert (report.rereads, report.rereads_pending) == (1, 0)
+
+    first = "https://jxt.example.gov.cn/files/2026-v3.xlsx"
+    second = "https://jxt.example.gov.cn/files/2026-v4.xlsx"
+    _direct_list(session, first, date(2026, 11, 2))
+    _direct_list(session, second, date(2026, 11, 2))
+    fake.responses[first] = FetchResult(first, "ok", final_url=first, text=check)
+    fake.responses[second] = _ok(second, _PROJECTS)
+    parse_lists(session, fetcher=fake)
+    assert fake.calls[2:] == [first, second]
+
+
 def test_paused_site_is_not_reached_through_a_redirect() -> None:
     """跳转到这一轮已停的网站也不去：每一跳都问（PoliteFetcher 的 hop_allowed）。"""
 
@@ -858,8 +1019,10 @@ def _notice(
     attachment: str,
     page_record: tuple[str, str | None] | None = None,
     attachment_record: tuple[str, str | None] | None = None,
+    more: tuple[str, ...] = (),
 ) -> Document:
-    """有详情页、带一个 .xlsx 附件的通知，可带以前的解析记录（状态, 原因）。"""
+    """有详情页、带一个 .xlsx 附件的通知，可带以前的解析记录（状态, 原因）；more：再带几个
+    没有记录的 .xlsx 附件。"""
     source = session.query(Source).first() or _source(session)
     now = datetime.now(UTC)
     document = Document(
@@ -882,7 +1045,8 @@ def _notice(
             status="ok",
             final_url=page,
             attachments=[
-                DocumentAttachment(position=0, name="名单", url=attachment, extension="xlsx")
+                DocumentAttachment(position=position, name="名单", url=url, extension="xlsx")
+                for position, url in enumerate((attachment, *more))
             ],
         )
     )
@@ -933,6 +1097,41 @@ def test_attachment_and_detail_page_are_reread(session) -> None:
     assert {(r.source_kind, r.status) for r in records} == {("detail", "ok"), ("attachment", "ok")}
     assert sorted(e.name for e in session.query(ListEntry)) == sorted(
         ["示例乙材料有限公司", "示例智能科技有限公司"]
+    )
+
+
+def test_throttled_attachment_pauses_the_site(session) -> None:
+    """附件被"访问过于频繁"挡回（12/08 浙江就是附件这条路）：同一网站的下一个附件这一轮不下、不写
+    库、算在"待下次"里，后面通知的详情页在这个网站上的也不去；别的网站照常，下一轮再读（独立审阅
+    12/08 第四轮）。"""
+    page = "https://www.example.gov.cn/art/2026/11/2/art_3.html"
+    first = "https://kjt.example.gov.cn/files/2026-q1.xlsx"
+    second = "https://kjt.example.gov.cn/files/2026-q2.xlsx"
+    blocked_page = "https://kjt.example.gov.cn/art/2026/11/2/art_4.html"
+    other = "https://www.example.gov.cn/files/2026-q3.xlsx"
+    _notice(session, page, first, more=(second,))
+    _notice(session, blocked_page, other)
+    fake = FakeFetcher(
+        {
+            page: FetchResult(page, "ok", final_url=page, text="<p>名单见附件</p>"),
+            first: FetchResult(first, "ok", final_url=first, text="访问过于频繁，请稍后再试"),
+            second: _ok(second, _PROJECTS),
+            blocked_page: FetchResult(blocked_page, "ok", final_url=blocked_page, text=_PAGE_TABLE),
+            other: _ok(other, _PROJECTS),
+        }
+    )
+
+    report = parse_lists(session, fetcher=fake)
+    assert fake.calls == [page, first, other]
+    assert (report.attachments_fetched, report.attachments_deferred) == (2, 1)
+    written = {record.source_url for record in session.query(ListParse)}
+    assert written == {page, first, other}
+
+    report = parse_lists(session, fetcher=fake)
+    assert fake.calls == [page, first, other, second, blocked_page]
+    assert (report.attachments_fetched, report.attachments_deferred) == (1, 0)
+    assert sorted(e.name for e in session.query(ListEntry)) == sorted(
+        ["示例智能科技有限公司", "示例智能科技有限公司", "示例乙材料有限公司"]
     )
 
 

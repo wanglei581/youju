@@ -2444,8 +2444,12 @@ def _text_node(
     """取正文用的正文区和区里跳过的块。_SITE_TEXT_SELECTORS 的网站先用那里写的框；框找不到、
     有字或有图片、内嵌文件（_MEDIA）的框不止一个（分不清哪个是正文；只有一张扫描图、一个内嵌
     PDF 的正文框也算一个）、唯一的框不到 20 字，或者框里取出来的算不上正文（只有一张图片这类）
-    时，照旧用原来的正文区 main_node（_body_node 选的，和加这些规则以前完全一样）。parse_detail
-    和 outside_body_lines 都用这里，refetch-bodies 核对去掉的行时和取正文是同一个区。"""
+    时，照旧用原来的正文区 main_node（_body_node 选的，和加这些规则以前完全一样）。原来就找不到
+    正文区的（main_node 是 None）不用这些框、照旧记找不到：这些规则只是把找到的正文区换成更准的
+    框；图解页这类正文是一张图的，框里只剩一行"政策原文：网址"，不能当正文。parse_detail 和
+    outside_body_lines 都用这里，refetch-bodies 核对去掉的行时和取正文是同一个区。"""
+    if main_node is None:
+        return None, frozenset()
     selector = _SITE_TEXT_SELECTORS.get(host)
     boxes = (
         [n for n in root.xpath(selector) if _plain_lines(n) or n.xpath(_MEDIA)] if selector else []
@@ -2455,8 +2459,6 @@ def _text_node(
         skipped = _skipped_blocks(node, host, site_text=True)
         if not _no_body(_plain_lines(node, skipped | dialogs)):
             return node, skipped
-    if main_node is None:
-        return None, frozenset()
     return main_node, _skipped_blocks(main_node, host)
 
 
