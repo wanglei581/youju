@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 
 import xlrd
 from docx import Document as DocxDocument
+from docx.table import Table as DocxTable
+from docx.table import _Cell as DocxCell
 from lxml import html
 from openpyxl import load_workbook
 
@@ -479,10 +481,14 @@ def _header_second_row(
       跨两列以上（_spans："法人代表""推荐信息"跨两列，下面分"姓名""电话"）或是"负责人""联系人"这类
       说人的格（_PERSON_HEADERS）。"承担单位"或标题一格跨满整张表、下面"名称|姓名|职称"（"姓名"和
       名称列同在一格下面）、不跨列的"类别"下面"推荐单位"不算；
-    - 别的格不管（"金额"下面的"万元"，Word 竖着合并重复的"地区"）。
+    - 名称列上写着字、名称列的表头又不跨列时（_name_spans 不成立），"建设单位""运营单位"这类第二遍
+      的词的格（不在名称列上）上面那一格也要不是名称列上面那一格、跨两列以上："牵头单位"单独一列
+      下面"名称"、跨两列的"成员"下面分"建设单位""运营单位"是第二行；"承担单位"单独一列下面"名称"、
+      不跨列的"项目"下面"建设单位"是另一张表的表头（agy 审阅 12/09 第十九轮）；
+    - 别的格不管（"金额"下面的"万元"，上下两行一样的"地区"）。
     名称列上是别的表头字的不算（个人名单里的"所在单位""毕业院校"，说项目的"项目名称"；agy 审阅 12/08
     第十三、十四轮）。agy 审阅第十六轮：只认说人的格太死；12/09 第十七轮：每一格都要在跨列的格下面
-    又太严。current 是规范化以后的各格（normalize_name）。"""
+    又太严；第十九轮：第二遍的词的格不看跨列。current 是规范化以后的各格（normalize_name）。"""
     name_i = indices[0]
     name = current[name_i] if name_i < len(current) else ""
     if name and not any(
@@ -490,14 +496,16 @@ def _header_second_row(
     ):
         return False
     name_cell = _left_cell(headers, name_i)
+    strict = not _name_spans(headers, current, name_i)
     for column, cell in enumerate(current):
-        if not _foreign_word(cell):
+        foreign = _foreign_word(cell)
+        if not foreign and (not strict or _second_header_index([cell]) is None):
             continue
         above = _left_cell(headers, column)
         if above is None or above == name_cell:
             return False
-        if not _spans(headers, above, len(current)) and not any(
-            word in headers[above] for word in _PERSON_HEADERS
+        if not _spans(headers, above, len(current)) and not (
+            foreign and any(word in headers[above] for word in _PERSON_HEADERS)
         ):
             return False
     return True
@@ -511,21 +519,6 @@ def _name_spans(headers: list[str], current: list[str], name_i: int) -> bool:
     name = current[name_i] if name_i < len(current) else ""
     cell = _left_cell(headers, name_i)
     return not name or (cell is not None and _spans(headers, cell, len(current)))
-
-
-def _word_repeats(headers: list[str], current: list[str]) -> list[int]:
-    """第二遍：Word 竖着合并的格在下一行重复上面一格的字——紧跟在当前表头下面的这一行里，和表头同一
-    列一样的格的列号。别的有字的格都要在第一行跨两列以上的格下面（两行表头的第二行："序号|承担单位|
-    承担单位"下面"序号|名称|地址"）；不是的是另一张表自己带"序号"的表头（"序号|承担单位|地区"下面
-    "序号|建设单位"，agy 审阅 12/08 第十六轮），返回空的。只有重复的字和空格的行（"序号||负责人"）
-    整行当空行。"""
-    repeated = [c for c, cell in enumerate(current[: len(headers)]) if cell and cell == headers[c]]
-    rest = [c for c, cell in enumerate(current) if cell and c not in repeated]
-    for column in rest:
-        above = _left_cell(headers, column)
-        if above is None or not _spans(headers, above, len(current)):
-            return []
-    return repeated
 
 
 def _left_cell(headers: list[str], column: int) -> int | None:
@@ -780,14 +773,11 @@ def _rule_entries(
         previous = last_filled
         if any(cells):
             last_filled = number
-        # 紧跟在当前表头下面（几张表连在一起读时新一张表重新算上一行，第一行不算）
+        # 紧跟在当前表头下面、让后面先不读的那行下面（几张表连在一起读时新一张表重新算上一行，第一
+        # 行都不算；没有下面几行支撑而先不读的不记那一行，stop_row 可能是空的；agy 审阅 12/09 第十九
+        # 轮）
         below = previous == header_row
-        if second and below and headers is not None and not _same_header(current, headers):
-            # Word 竖着合并的格在下一行重复上面一格的字（"序号""承担单位"）：当空格子（agy 审阅
-            # 12/09 第十八轮）
-            for column in _word_repeats(headers, current):
-                cells[column] = ""
-            current = [normalize_name(value) for value in cells]
+        after_stop = stopped and previous is not None and previous == stop_row
         # 第二遍：两行的表头的第一行的各列——这一行紧跟在让后面先不读的那行（先不读时）或当前表头
         # 下面，当新表头时没写的列用那一行的（_restart_columns）。自己带"序号"格的是完整的表头，
         # 不用；几张表连在一起读时新一张表重新算上一行（见上），第一行也不用（agy 审阅 12/08
@@ -795,9 +785,9 @@ def _rule_entries(
         if not second or _sequence_header(current):
             first = None
         elif stopped:
-            first = stop_columns if previous == stop_row else None
+            first = stop_columns if after_stop else None
         else:
-            first = indices if previous == header_row else None
+            first = indices if below else None
         if not second:
             name_index = _header_index(current, _NAME_HEADERS, _NAME_HEADERS_EXACT)
         else:
@@ -807,7 +797,7 @@ def _rule_entries(
                 # 和当前表头一模一样（分页、分批的表重复的表头）：照旧按当前的各列读——换过的名称列
                 # （_unit_column）、用第一行的序号等列（_inherit）都不变。先不读的时候中间隔着别的
                 # 表的表头，当新表头重新认各列（agy 审阅 12/09 第十七轮：原来接着用前一张表的列；
-                # 第十八轮：只有一格有字的照样不算）
+                # 第十八、十九轮：残行、序号列上是数字的照样不算，只有一格有字的还要下面几行支撑）
                 header_row = number
                 found = False
                 continue
@@ -842,7 +832,7 @@ def _rule_entries(
                     unit is None
                     and _fragment(cells)
                     and not (
-                        (stopped and previous == stop_row)
+                        after_stop
                         or (
                             indices is None
                             and not stopped
@@ -854,10 +844,12 @@ def _rule_entries(
                 elif stopped:
                     # 先不读的地方：那张表的数据行不算；下面几行在它的名称列上有机构名称的才当新
                     # 表头。两行的表头按用了第一行的列以后看（靠信用代码才算机构的也认得出）。和当前
-                    # 表头一模一样的不用看下面几行（只有一格有字的上面已经不算了，agy 审阅第十八轮）
+                    # 表头一模一样、两格以上有字的（分页或中间插着个人名单的同一张表）不用看下面
+                    # 几行；只有一格有字的（"参赛企业"）照样要看（agy 审阅 12/09 第十八、十九轮）
                     columns = _restart_columns(current, name_index, first)
                     if _numbered(cells, stop_sequence) or (
-                        not same and not _supported(following, columns)
+                        not (same and sum(map(bool, current)) > 1)
+                        and not _supported(following, columns)
                     ):
                         name_index = None
                 elif indices is not None:
@@ -866,11 +858,13 @@ def _rule_entries(
                     if (
                         _data_row(cells, indices)
                         or (unit is None and _section_row(current, indices, following))
+                        # 两行表头的第二行；不带"序号"的第一行可能是"参赛企业"这种标题行，下面几行在
+                        # 原来的名称列上还有机构名称才算（agy 审阅 12/09 第十九轮）
                         or (
                             unit is None
                             and below
-                            and _sequence_header(headers or [])
                             and _header_second_row(headers or [], current, indices)
+                            and (_sequence_header(headers or []) or _supported(following, indices))
                         )
                     ):
                         name_index = None
@@ -1078,7 +1072,25 @@ def _docx_entries(
                 _budget=budget,
             )
         )
+    if not entries:
+        # 整份文件按原来的读法一条也没读出：第二遍用竖着合并的格只在最上面一行有字的各行
+        # （_docx_rows），格数和原来一样，另算预算
+        fresh = _TableBudget()
+        budget.tables = [
+            (fresh.read(_docx_rows(table)), starts)
+            for table, (_, starts) in zip(document.tables, budget.tables, strict=True)
+        ]
     return entries
+
+
+def _docx_rows(table: DocxTable) -> Iterator[list[str]]:
+    """第二遍读 Word 用的各行（和 row.cells 一样多、先后一样）：每格按文件里它自己的字读——竖着合并
+    的格只有最上面一格有字，下面几格是空的，和 xlsx、PDF、展开的网页一样。python-docx 的 row.cells
+    每行都给最上面那格的字，两行表头里上下合并的"序号""承担单位"在第二行又出现一遍，会当成另一张
+    表自己的表头（agy 审阅 12/09 第十八、十九轮；按字猜会把 xlsx 里真的另一张表的"序号"也清掉）。
+    横着合并的格照旧每格都是这几个字。"""
+    for row in table.rows:
+        yield [DocxCell(tc, table).text for tc in row._tr.tc_lst for _ in range(tc.grid_span)]
 
 
 _META_CHARSET = re.compile(rb"charset\s*=\s*[\"']?\s*([A-Za-z0-9_-]+)", re.I)

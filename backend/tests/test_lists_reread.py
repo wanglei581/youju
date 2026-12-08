@@ -7,6 +7,7 @@ from io import BytesIO
 from pathlib import Path
 
 import pytest
+from docx import Document as DocxDocument
 from openpyxl import Workbook
 from openpyxl.styles import Font
 
@@ -1250,6 +1251,20 @@ def test_second_pass_combined_header_unit_column() -> None:
         ["2", "示例丁大学", "示例人员"],
     ]
     assert _names(rows) == ["示例甲有限公司"]
+    # 先不读时和只有一格的表头一样的行（"参赛企业|"），下面几行没有机构名称的也不算（agy 审阅 12/09
+    # 第十九轮；两格以上一样的见下面）
+    rows = [
+        ["参赛企业"],
+        ["示例甲有限公司"],
+        ["项目", "姓名"],
+        ["示例项目", "示例人员"],
+        ["参赛企业", ""],
+        ["示例人员二", ""],
+        ["示例人员三", ""],
+        ["示例人员四", ""],
+        ["示例乙有限公司", ""],
+    ]
+    assert _names(rows) == ["示例甲有限公司"]
     # 先不读以后（中间插着个人名单）又出现一模一样的表头：接着按这个表头读
     rows = [
         ["序号", "承担单位"],
@@ -1470,63 +1485,55 @@ def test_second_pass_header_second_row_under_merged_cells() -> None:
     pages = [pages[0], ["", "", "", ""], *pages[1:]]
     assert parser._rule_entries(pages, second=True, starts=frozenset({1})) == []
     assert [e.name for e in parser._rule_entries(pages, second=True)] == ["示例甲有限公司"]
-    # Word 竖着合并的格在下一行重复上面一格的字（"序号""承担单位"）：和表头同一列一样的字当空格子
-    # （agy 审阅 12/09 第十八轮：原来带"序号"当别的表的表头停读，或按"建设单位"另起表头）
-    for rows in (
-        [
-            ["序号", "承担单位", "承担单位"],
-            ["序号", "名称", "地址"],
-            ["1", "示例甲有限公司", "示例地址"],
-        ],
-        [
-            ["序号", "成员", "成员", "承担单位"],
-            ["序号", "建设单位", "运营单位", "承担单位"],
-            ["1", "示例丙建设有限公司", "示例丁运营有限公司", "示例甲有限公司"],
-        ],
-    ):
-        assert _fields(rows) == [("示例甲有限公司", None, "1", None)], rows[1]
-
-    def second(rows):
-        return [(e.name, e.sequence, e.region) for e in parser._rule_entries(rows, second=True)]
-
-    # 只有重复的字和空格的行（第二行这一格没写）整行当空行，接着按第一行读（不带"序号"停读，也不按
-    # "序号|承担单位"另起表头、丢了"地区"一列）
+    # 不是 Word 读出来的：第二行带"序号"的是另一张表自己的表头，按它读（agy 审阅 12/09 第十九轮：
+    # 原来按字猜 Word 重复，把"序号"清掉、接着读"承担单位"一列，漏了这张表）
+    rows = [
+        ["序号", "承担单位"],
+        ["序号", "名称", "建设单位"],
+        ["1", "示例项目", "示例丙建设有限公司"],
+    ]
+    found = parser._rule_entries(rows, second=True)
+    assert [(e.name, e.sequence) for e in found] == [("示例丙建设有限公司", "1")]
+    # 没有序号的表头下面也一样："成员"跨两列、下面分"建设单位""运营单位"是第二行，照旧读"承担单位"
+    rows = [
+        ["承担单位", "成员", ""],
+        ["", "建设单位", "运营单位"],
+        ["示例甲有限公司", "示例丙建设有限公司", "示例丁运营有限公司"],
+    ]
+    assert [e.name for e in parser._rule_entries(rows, second=True)] == ["示例甲有限公司"]
+    # "建设单位"上面那一格不跨列（"项目"）的不是第二行，是另一张表的表头：按"建设单位"读
+    rows = [
+        ["序号", "承担单位", "项目"],
+        ["批次", "名称", "建设单位"],
+        ["一", "示例项目", "示例丙建设有限公司"],
+    ]
+    assert [e.name for e in parser._rule_entries(rows, second=True)] == ["示例丙建设有限公司"]
+    # "建设单位"上面是不跨列的"负责人"也一样（说人的格只给"姓名"这类格用）
     rows = [
         ["序号", "承担单位", "负责人"],
-        ["序号", "", "负责人"],
-        ["1", "示例甲有限公司", "示例人员"],
+        ["", "名称", "建设单位"],
+        ["1", "示例项目", "示例丙建设有限公司"],
     ]
-    assert second(rows) == [("示例甲有限公司", "1", None)]
+    assert [e.name for e in parser._rule_entries(rows, second=True)] == ["示例丙建设有限公司"]
+    # 带"序号"的表头下面的第二行不用看下面几行：头几家不是机构名称（"某某局"）也照旧读原来的名称列
     rows = [
-        ["序号", "承担单位", "地区"],
-        ["序号", "承担单位", ""],
-        ["1", "示例甲有限公司", "示例市"],
+        ["序号", "牵头单位", "", "联系人", ""],
+        ["", "", "运营单位", "姓名", "电话"],
+        ["1", "示例市某某局", "示例乙有限公司", "示例人员", "示例号码"],
+        ["2", "示例县某某局", "示例丙有限公司", "示例人员", "示例号码"],
+        ["3", "示例市某某委员会", "示例丁有限公司", "示例人员", "示例号码"],
+        ["4", "示例甲有限公司", "示例戊有限公司", "示例人员", "示例号码"],
     ]
-    assert second(rows) == [("示例甲有限公司", "1", "示例市")]
-    # 和表头一模一样的行不当重复的字：照旧当重复的表头，下面的第二行照样认
+    assert [e.name for e in parser._rule_entries(rows, second=True)] == ["示例甲有限公司"]
+    # 没有下面几行支撑而先不读的不记那一行：新一张表开头不当紧跟在它下面，一格的"|参赛企业"照样不算
+    # 表头（agy 审阅 12/09 第十九轮）
     rows = [
-        ["序号", "承担单位", "承担单位"],
-        ["序号", "承担单位", "承担单位"],
-        ["序号", "名称", "地址"],
-        ["1", "示例甲有限公司", "示例地址"],
+        ["序号", "承担单位"],
+        ["", "项目名称", "建设单位"],
+        ["", "参赛企业"],
+        ["1", "示例甲有限公司"],
     ]
-    assert second(rows) == [("示例甲有限公司", "1", None)]
-    # 只看紧跟在表头下面的一行：读完一张表以后，另一张表自己带"序号"的表头照旧按它的序号读
-    rows = [
-        ["序号", "承担单位", "承担单位"],
-        ["1", "示例甲有限公司", "示例地址"],
-        ["序号", "建设单位", "运营单位"],
-        ["1", "示例丙建设有限公司", "示例丁运营有限公司"],
-    ]
-    assert second(rows) == [("示例甲有限公司", "1", None), ("示例丙建设有限公司", "1", None)]
-    # 只在第二遍：第一遍照 main 读（第二行的"序号"照样当序号一列）
-    rows = [
-        ["序号", "申报单位", "申报单位"],
-        ["序号", "单位名称", "所在地区"],
-        ["1", "示例甲有限公司", "示例市"],
-    ]
-    first = parser._rule_entries(rows, second=False)
-    assert [(e.name, e.sequence, e.region) for e in first] == [("示例甲有限公司", "1", "示例市")]
+    assert parser._rule_entries(rows, second=True, starts=frozenset({0, 2})) == []
     # 只说名称的字 24 个都认（直接看第二遍：里面有"单位名称""企业名称"这种 main 原有的表头）
     for word in (
         "名称", "全称", "单位名称", "单位全称", "企业名称", "企业全称", "机构名称", "机构全称",
@@ -3262,3 +3269,87 @@ def test_detail_page_is_not_reread_when_names_are_in_attachments(session) -> Non
     assert (report.rereads, report.rereads_pending) == (0, 0)
     record = session.query(ListParse).filter_by(document_id=document.id, source_url=page).one()
     assert (record.status, record.failure_reason) == ("empty", LEGACY_NO_TABLE)
+
+
+def _docx(
+    rows: list[list[str | None]], merges: list[tuple[tuple[int, int], tuple[int, int]]]
+) -> bytes:
+    """造一份只有一张表的 Word：先按 merges 合并格（python-docx 的 merge），再填字，None 是合并
+    进去的格。"""
+    document = DocxDocument()
+    table = document.add_table(rows=len(rows), cols=len(rows[0]))
+    for (top, left), (bottom, right) in merges:
+        table.cell(top, left).merge(table.cell(bottom, right))
+    for r, row in enumerate(rows):
+        for c, text in enumerate(row):
+            if text is not None:
+                table.cell(r, c).text = text
+    buffer = BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
+
+
+def test_second_pass_word_vertical_merges() -> None:
+    """第二遍读 Word：竖着合并的格只在最上面一行有字（python-docx 的 row.cells 每行都给最上面那格的
+    字，上下合并的"序号"在第二行又出现一遍，会当成另一张表的表头；agy 审阅 12/09 第十八、十九
+    轮）。"""
+    a, c, d = "示例甲有限公司", "示例丙建设有限公司", "示例丁运营有限公司"
+    cases = [
+        # "序号"上下合并、"承担单位"跨两列下面分"名称""地址"
+        (
+            [["序号", "承担单位", None], [None, "名称", "地址"], ["1", a, "示例地址"]],
+            [((0, 0), (1, 0)), ((0, 1), (0, 2))],
+        ),
+        # "承担单位"也上下合并，"成员"下面分"建设单位""运营单位"
+        (
+            [
+                ["序号", "成员", None, "承担单位"],
+                [None, "建设单位", "运营单位", None],
+                ["1", c, d, a],
+            ],
+            [((0, 0), (1, 0)), ((0, 1), (0, 2)), ((0, 3), (1, 3))],
+        ),
+        # "金额"下面"万元"
+        (
+            [
+                ["序号", "承担单位", None, "金额"],
+                [None, "名称", "地址", "万元"],
+                ["1", a, "示例地址", "10"],
+            ],
+            [((0, 0), (1, 0)), ((0, 1), (0, 2))],
+        ),
+        # "牵头单位"单独一列下面"名称"，"成员"下面分"建设单位""运营单位"
+        (
+            [
+                ["序号", "牵头单位", "成员", None],
+                [None, "名称", "建设单位", "运营单位"],
+                ["1", a, c, d],
+            ],
+            [((0, 0), (1, 0)), ((0, 2), (0, 3))],
+        ),
+        # 第二行这一格没写：上下合并的格清空以后整行是空的
+        (
+            [["序号", "承担单位", "负责人"], [None, "", None], ["1", a, "示例人员"]],
+            [((0, 0), (1, 0)), ((0, 2), (1, 2))],
+        ),
+        # "序号"占两列两行：合并的几列都清空
+        (
+            [
+                ["序号", None, "承担单位", None],
+                [None, None, "名称", "地址"],
+                ["1", None, a, "示例地址"],
+            ],
+            [((0, 0), (1, 1)), ((0, 2), (0, 3)), ((2, 0), (2, 1))],
+        ),
+    ]
+    for rows, merges in cases:
+        found = parse_attachment(_docx(rows, merges), "docx")
+        assert [(e.name, e.sequence) for e in found] == [(a, "1")], rows[1]
+    # 没有序号的表头
+    rows = [["承担单位", "成员", None], [None, "建设单位", "运营单位"], [a, c, d]]
+    found = parse_attachment(_docx(rows, [((0, 0), (1, 0)), ((0, 1), (0, 2))]), "docx")
+    assert [e.name for e in found] == [a]
+    # 原来的读法照旧用 row.cells（第二行的"序号"照样当序号一列），原来读得出的一字不差
+    rows = [["序号", "申报单位", None], [None, "单位名称", "所在地区"], ["1", a, "示例市"]]
+    found = parse_attachment(_docx(rows, [((0, 0), (1, 0)), ((0, 1), (0, 2))]), "docx")
+    assert [(e.name, e.sequence, e.region) for e in found] == [(a, "1", "示例市")]
