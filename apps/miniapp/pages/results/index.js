@@ -67,16 +67,18 @@ Page({
     this.ids = value.split(',').filter(Boolean);
     this.taskId = String(q.taskId || '');
     // 保存时导出记录用的名称、要替代的旧记录编号：exporter.previewDocs 用页面间的事件通道交过来（不放网址）；
-    // 没交过来就照旧用结果标题、新增一条
+    // 没交过来（或事件通道出错）就照旧用结果标题、新增一条，页面照常打开
     this.label = '';
     this.replaces = undefined;
-    const channel = typeof this.getOpenerEventChannel === 'function' ? this.getOpenerEventChannel() : null;
-    if (channel && typeof channel.on === 'function') {
-      channel.on(RECORD_EVENT, (info) => {
-        this.label = info && typeof info.label === 'string' ? info.label.trim() : '';
-        this.replaces = info && Number.isSafeInteger(info.replaces) && info.replaces > 0 ? info.replaces : undefined;
-      });
-    }
+    try {
+      const channel = typeof this.getOpenerEventChannel === 'function' ? this.getOpenerEventChannel() : null;
+      if (channel && typeof channel.on === 'function') {
+        channel.on(RECORD_EVENT, (info) => {
+          this.label = info && typeof info.label === 'string' ? info.label.trim() : '';
+          this.replaces = info && Number.isSafeInteger(info.replaces) && info.replaces > 0 ? info.replaces : undefined;
+        });
+      }
+    } catch (e) { /* 同上：拿不到就不用 */ }
     this.setData({ current: q.current === '1', advisor: q.mode === 'advisor' });
   },
   onShow() { this.visible = true; return this.restart(); },

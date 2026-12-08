@@ -566,7 +566,7 @@ Page({
         confirmText: '关注',
         success: (res) => {
           if (!res.confirm) return;
-          const name = (res.content || '').trim().slice(0, 40) || this.followName();
+          const name = Array.from((res.content || '').trim()).slice(0, 40).join('') || this.followName();
           api.createFollow(name, conditions)
             .then((created) => {
               // 微信提醒还没开通时只告诉用户已关注，不问要不要订阅

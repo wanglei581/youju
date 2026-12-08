@@ -105,10 +105,17 @@ function httpsRequest(options) {
   send(false);
 }
 
+// 参数里有半个字（单独的代理字符，比如截断的表情）时 encodeURIComponent 会直接报错、请求发不出去：先去掉，去掉后空了就不带
+function wholeText(value) {
+  return Array.from(String(value)).filter((c) => !/^[\uD800-\uDFFF]$/.test(c)).join('');
+}
+
 function query(params) {
   const parts = Object.keys(params || {})
-    .filter((k) => params[k] !== undefined && params[k] !== null && params[k] !== '')
-    .map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(params[k])}`);
+    .filter((k) => params[k] !== undefined && params[k] !== null)
+    .map((k) => [k, wholeText(params[k])])
+    .filter(([, value]) => value !== '')
+    .map(([k, value]) => `${encodeURIComponent(k)}=${encodeURIComponent(value)}`);
   return parts.length ? `?${parts.join('&')}` : '';
 }
 
@@ -133,8 +140,12 @@ function forgetAgreed() {
 // 67 秒才第一次成功。期间网关可能回 502/503/504、调用很快失败，也可能一直不回到 15 秒超时。读数据（GET）
 // 遇到这三种情况都接着重试，间隔 1.5、3、5、8 秒，之后每 10 秒一次，从第一次发出算起超过 90 秒就不再发新的请求；
 // 写操作（POST 等）不重试（先叫醒接口服务再发，见 afterWake），404、422、500 等也不重试。
+// HTTPS 模式（2.0 自建服务器常开，没有冷启动）不用 90 秒：读数据从第一次发出算总共最多等 30 秒——每次最多等 15 秒，
+// 超时就再发一次、只等到 30 秒为止，还不行就报错；没连上、网关 502/503/504 也只在这 30 秒里按上面的间隔重试。
+// 写操作在 HTTPS 模式本来就直接发、不重试，不变。
 const RETRY_DELAYS = [1500, 3000, 5000, 8000, 10000];
 const MAX_WAIT = 90000;
+const HTTPS_MAX_WAIT = 30000;
 const TIMEOUT = 15000;
 const GATEWAY_CODES = [502, 503, 504];
 const startupPages = new Map();
@@ -153,14 +164,15 @@ function stopStartup(page) {
 
 // token.cancelled 为真时不再发新的重试（admin 先回了，接口服务这边就停，"正在连接"提示也跟着消失）。
 // opts.quiet：不显示页面上的"正在连接"提示（叫醒接口服务用）；opts.budget.until：到这个时间就不再发新的请求，
-// 默认从第一次发出算 90 秒，别人可以把它往后推（见 wake）；opts.noTimeoutRetry：超时不重发（见 lookup）
+// 默认从第一次发出算 90 秒（HTTPS 模式 30 秒），别人可以把它往后推（见 wake）；opts.noTimeoutRetry：超时不重发（见 lookup）。
+// attempt 收到离期限还剩多少毫秒，HTTPS 模式用它把这一次的等待截到期限为止（见 attemptTimeout）
 function withRetry(attempt, method, token, opts) {
   let starting = false;
   const quiet = Boolean(opts && opts.quiet);
   const noTimeoutRetry = Boolean(opts && opts.noTimeoutRetry);
-  const budget = (opts && opts.budget) || { until: Date.now() + MAX_WAIT };
+  const budget = (opts && opts.budget) || { until: Date.now() + (HTTPS ? HTTPS_MAX_WAIT : MAX_WAIT) };
   const stopped = () => Boolean(token && token.cancelled);
-  const run = (n) => attempt().catch((err) => {
+  const run = (n) => attempt(budget.until - Date.now()).catch((err) => {
     if (method !== 'GET' || !err || !err.retryable || (noTimeoutRetry && err.timeout) || stopped()) throw err;
     const delay = RETRY_DELAYS[Math.min(n, RETRY_DELAYS.length - 1)];
     if (Date.now() + delay >= budget.until) throw err;
@@ -175,7 +187,12 @@ function withRetry(attempt, method, token, opts) {
   return run(0).then((value) => { finish(); return value; }, (err) => { finish(); throw err; });
 }
 
-// 15 秒没有返回：算超时（读数据的请求在 90 秒内会再试）
+// 这一次最多等多久：HTTPS 模式不超过离期限剩下的时间（至少 1 秒），读数据总共最多约 30 秒；云托管照旧
+function attemptTimeout(timeout, left) {
+  return HTTPS ? Math.max(1000, Math.min(timeout, left)) : timeout;
+}
+
+// 15 秒没有返回：算超时（读数据的请求在期限内会再试：云托管 90 秒，HTTPS 30 秒）
 function timeoutError() {
   const err = new Error('网络不太好，请稍后再试');
   err.timeout = true;
@@ -183,7 +200,7 @@ function timeoutError() {
   return err;
 }
 
-// 调用失败（没有拿到响应，包括云托管自己报超时）：读数据的请求在 90 秒内会再试
+// 调用失败（没有拿到响应，包括云托管自己报超时）：读数据的请求在期限内会再试（同上）
 function callFailure(res) {
   const err = new Error('网络不太好，请稍后再试');
   err.retryable = true;
@@ -324,7 +341,7 @@ function request(path, params, options) {
   if (method !== 'GET') return afterWake(() => requestOnce(url, method, data, header));
   if (!adminRead(url, method)) {
     const timeout = (options && options.timeout) || TIMEOUT;
-    return withRetry(() => requestOnce(url, method, data, header, undefined, timeout), method, null, { noTimeoutRetry: Boolean(options && options.noTimeoutRetry) });
+    return withRetry((left) => requestOnce(url, method, data, header, undefined, attemptTimeout(timeout, left)), method, null, { noTimeoutRetry: Boolean(options && options.noTimeoutRetry) });
   }
   return new Promise((resolve, reject) => {
     const token = { cancelled: false };
@@ -570,6 +587,7 @@ function lists() {
 const DEMO_COMPANY = '演示科技有限公司';
 const DEMO_ENTRY = 'DemoDemoDemoDemoDemoDemoDemoDemo';
 // 查名单（HTTPS 模式）：最多等 30 秒，超时不重发，超时就提示"查询超时"；没连上、网关 502/503/504 照旧按通用规则重试
+// （HTTPS 模式从第一次发出算总共也是 30 秒为止）
 const LOOKUP_TIMEOUT = 30000;
 function lookup(q) {
   if (HTTPS) {
@@ -678,21 +696,21 @@ function exportOnce(body) {
 // 附件副本的一段（ArrayBuffer）：服务端存有副本的附件按段取（每段不超过云托管返回上限 1000 KiB），
 // version 是详情接口给的版本，对不上（副本已更新）时服务端返回 409
 function attachmentPart(id, version, part) {
-  return withRetry(() => attachmentPartOnce(id, version, part), 'GET');
+  return withRetry((left) => attachmentPartOnce(id, version, part, attemptTimeout(TIMEOUT, left)), 'GET');
 }
 
-function attachmentPartOnce(id, version, part) {
+function attachmentPartOnce(id, version, part, timeout) {
   const path = `/api/v1/attachments/${encodeURIComponent(id)}/content${query({ v: version, part })}`;
-  return binaryPartOnce(path, false);
+  return binaryPartOnce(path, false, timeout);
 }
 
-function binaryPartOnce(path, advisor) {
+function binaryPartOnce(path, advisor, timeout = TIMEOUT) {
   return new Promise((resolve, reject) => {
     const state = availability(config.cloudService);
     let settled = false;
     const finish = (fn, value) => { if (!settled) { settled = true; clearTimeout(timer); fn(value); } };
     const failWith = (err) => { if (!settled) { state.failed(); finish(reject, err); } };
-    const timer = setTimeout(() => failWith(timeoutError()), TIMEOUT);
+    const timer = setTimeout(() => failWith(timeoutError()), timeout);
     const done = (res) => {
       if (settled) return; // 忽略超时后的旧回调，不能改写新的暖态或同意记录
       state.answered(res.statusCode);
@@ -705,7 +723,7 @@ function binaryPartOnce(path, advisor) {
     };
     const fail = (res) => failWith(callFailure(res));
     if (HTTPS) {
-      httpsRequest({ url: path, method: 'GET', header: {}, dataType: 'other', responseType: 'arraybuffer', timeout: TIMEOUT, success: done, fail });
+      httpsRequest({ url: path, method: 'GET', header: {}, dataType: 'other', responseType: 'arraybuffer', timeout, success: done, fail });
     } else if (CLOUD) {
       wx.cloud.callContainer({
         config: { env: config.cloudEnv },
@@ -715,12 +733,12 @@ function binaryPartOnce(path, advisor) {
         // 二进制内容：dataType 要设成 other，否则 SDK 会把内容当文字解析而报错（10/7 开发者工具实测）
         dataType: 'other',
         responseType: 'arraybuffer',
-        timeout: TIMEOUT,
+        timeout,
         success: done,
         fail,
       });
     } else {
-      wx.request({ url: config.devBaseUrl + path, method: 'GET', dataType: 'other', responseType: 'arraybuffer', timeout: TIMEOUT, success: done, fail });
+      wx.request({ url: config.devBaseUrl + path, method: 'GET', dataType: 'other', responseType: 'arraybuffer', timeout, success: done, fail });
     }
   });
 }
@@ -875,7 +893,7 @@ function createAdvisorTask(data, key) {
 // 只问接口服务（不走 admin，两个服务设置不一样时以 api 为准）；在后台问，不显示"正在连接"
 function advisorMode() {
   if (!isLive()) return Promise.resolve({ open: false, available: false });
-  return withRetry(() => requestOnce('/api/v1/advisor/mode', 'GET', undefined, {}), 'GET', null, { quiet: true });
+  return withRetry((left) => requestOnce('/api/v1/advisor/mode', 'GET', undefined, {}, undefined, attemptTimeout(TIMEOUT, left)), 'GET', null, { quiet: true });
 }
 
 function advisorStatus() {
@@ -893,7 +911,7 @@ function advisorSeason(options = {}) {
   if (seasonMemo && !options.refresh && Date.now() < seasonMemo.until) return seasonMemo.promise;
   if (!isLive()) return Promise.resolve(null);
   const memo = { until: Infinity };
-  memo.promise = withRetry(() => requestOnce('/api/v1/advisor/status', 'GET', undefined, {}), 'GET', null, { quiet: true })
+  memo.promise = withRetry((left) => requestOnce('/api/v1/advisor/status', 'GET', undefined, {}, undefined, attemptTimeout(TIMEOUT, left)), 'GET', null, { quiet: true })
     .then((res) => (res && res.season) || null, () => null)
     .then((season) => {
       memo.until = Date.now() + SEASON_REUSE;
@@ -919,7 +937,7 @@ function downloadAdvisorTask(id) {
 }
 
 function advisorTaskPart(id, part) {
-  return withRetry(() => binaryPartOnce(`/api/v1/advisor/tasks/${encodeURIComponent(id)}/file${query({ part })}`, true), 'GET');
+  return withRetry((left) => binaryPartOnce(`/api/v1/advisor/tasks/${encodeURIComponent(id)}/file${query({ part })}`, true, attemptTimeout(TIMEOUT, left)), 'GET');
 }
 
 function advisorTasks() {

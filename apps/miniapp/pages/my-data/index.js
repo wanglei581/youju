@@ -191,7 +191,8 @@ Page({
         if (!res.confirm) return;
         const next = (res.content || '').trim();
         if (!next || next === name) return;
-        api.renameFollow(id, next.slice(0, 40))
+        // 按字截（服务端也按字数算），不把表情截成半个
+        api.renameFollow(id, Array.from(next).slice(0, 40).join(''))
           .then(() => { wx.showToast({ title: '已改名', icon: 'none' }); this.load(); })
           .catch((err) => wx.showToast({ title: err.message || '没改成，请稍后再试', icon: 'none' }));
       },
