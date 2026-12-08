@@ -5,10 +5,10 @@ const { shortTime } = require('../../utils/format.js');
 
 const FORMAT_NAME = { xlsx: 'Excel', docx: 'Word' };
 
-// 转发时的文件名：去掉文件名里不能用的字符
+// 转发时的文件名：去掉文件名里不能用的字符；最多 40 个字，按字符截，不把表情拆成半个，旧记录里的半个字也去掉（12/08 审阅）
 function fileName(record) {
-  const base = (record.label || '有据导出').replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 40);
-  return `${base}.${record.format}`;
+  const chars = Array.from((record.label || '有据导出').replace(/[\\/:*?"<>|\s]+/g, '_')).filter((c) => !/^[\uD800-\uDFFF]$/.test(c));
+  return `${chars.slice(0, 40).join('') || '有据导出'}.${record.format}`;
 }
 
 // 导出记录只存在这台手机上（utils/exports.js）；演示模式显示演示数据

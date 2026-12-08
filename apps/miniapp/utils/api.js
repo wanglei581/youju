@@ -569,8 +569,7 @@ function lists() {
 // 演示数据只对虚构的"演示科技有限公司"给出结果，页面会标明"演示数据"
 const DEMO_COMPANY = '演示科技有限公司';
 const DEMO_ENTRY = 'DemoDemoDemoDemoDemoDemoDemoDemo';
-// 查名单（自建服务器，12/08 走查）：最多等 30 秒，超时不重发，超时就说"查询超时"。超时重发是给云托管冷启动定的规则，
-// 用在查名单上只会让用户多等一分多钟，最后看到的还是"网络不太好"。没连上、网关 502/503/504 照旧重试
+// 查名单（HTTPS 模式）：最多等 30 秒，超时不重发，超时就提示"查询超时"；没连上、网关 502/503/504 照旧按通用规则重试
 const LOOKUP_TIMEOUT = 30000;
 function lookup(q) {
   if (HTTPS) {

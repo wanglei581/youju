@@ -16,6 +16,8 @@ const NAME_MAX = 60;
 const shareName = (value) => String(value || '').replace(/\s+/g, ' ').trim();
 // 网址参数解码：微信把路径里的参数原样（没解码）交给 onLoad，这里解码一次；坏的编码不报错，原样当作文字
 const decode = (value) => { try { return decodeURIComponent(value || ''); } catch (e) { return String(value || ''); } };
+// 去掉半个字：输入框按长度截断时可能把表情截成半个，查询时 encodeURIComponent 会报错、页面一直转圈（12/08 审阅）
+const whole = (value) => Array.from(String(value || '')).filter((c) => !/^[\uD800-\uDFFF]$/.test(c)).join('');
 // 从转发卡片打开时页面栈里只有这一页：左上角显示"首页"（点了回首页），不显示返回箭头
 const firstPage = () => typeof getCurrentPages === 'function' && getCurrentPages().length <= 1;
 // 查名单结果里条目编号的样子（服务端加密的 32 位编号，见 youju/lists/evidence.py）
@@ -173,13 +175,17 @@ Page({
     wx.navigateBack({ fail: () => wx.switchTab({ url: '/pages/home/index' }) });
   },
 
+  // 返回去掉半个字后的内容，输入框里也换成它（和搜索框一样）
   onInput(e) {
-    this.setData({ name: e.detail.value });
+    const value = String(e.detail.value || '');
+    const name = whole(value);
+    this.setData({ name });
+    return name === value ? undefined : name;
   },
 
   // 只查企业和机构，不查个人（像个人姓名的，服务端返回说明）
   query() {
-    const name = this.data.name.trim();
+    const name = whole(this.data.name).trim();
     if (name.replace(/\s+/g, '').length < 2) {
       wx.showToast({ title: '请输入企业全称', icon: 'none' });
       return;

@@ -157,12 +157,14 @@ function previewDocs(ids, options = {}) {
   return new Promise((resolve) => wx.navigateTo({
     url: `/pages/results/index?ids=${encodeURIComponent(ids.map(String).join(','))}&current=${options.current ? '1' : '0'}`,
     success: (res) => {
-      if ((label || replaces) && res && res.eventChannel) res.eventChannel.emit(RECORD_EVENT, { label, replaces });
+      // 交不过去（没有事件通道或出错）时结果页照旧用结果标题、不替代，不影响打开
+      try {
+        if ((label || replaces) && res && res.eventChannel && typeof res.eventChannel.emit === 'function') res.eventChannel.emit(RECORD_EVENT, { label, replaces });
+      } catch (e) { /* 同上 */ }
       resolve(true);
     },
     fail: () => { wx.showToast({ title: '结果页未打开，请重试', icon: 'none' }); resolve(false); },
   }));
-
 }
 
 module.exports = { exportDocs, previewDocs, MAX, RECORD_EVENT, open, exists, removeFiles, save, clearOld, remove };

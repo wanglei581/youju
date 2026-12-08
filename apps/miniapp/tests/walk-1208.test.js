@@ -1,4 +1,4 @@
-// 12/08 走查找到的三处：搜索框粘贴长标题被服务端拒收、查名单的等待和重发规则（自建服务器）、
+// 12/08 走查找到的三处：搜索框粘贴长标题被服务端拒收、查名单的等待和重发规则（HTTPS 模式）、
 // 导出记录名称和替代关系没带到结果页。依赖都用替身，不读 legal.js 或本机配置。
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -107,7 +107,7 @@ test('查名单的输入框最多 100 个字，和服务端查名单的上限一
   assert.match(read('../../backend/src/youju/api/v1.py'), /Query\(min_length=2, max_length=100, description="企业全称（也认统一社会信用代码）"\)/);
 });
 
-// ---- 查名单（自建服务器）：最多等 30 秒，超时不重发 ----
+// ---- 查名单（HTTPS 模式）：最多等 30 秒，超时不重发 ----
 
 function https() {
   const requests = []; const timers = []; let next = 1;
@@ -191,6 +191,44 @@ test('查名单：服务端的答复（如 422）照原话报，不改成"查询
   await assert.rejects(result, (err) => err.message === '请输入企业全称' && err.status === 422);
 });
 
+test('查名单：网关 504 照旧重试，不当成"查询超时"', async () => {
+  const h = https();
+  const result = h.api.lookup('某某科技有限公司');
+  await flush();
+  h.requests[0].success({ statusCode: 504, data: '' });
+  await flush();
+  h.fire(1500);
+  await flush();
+  assert.equal(h.requests.length, 2);
+  h.requests[1].success({ statusCode: 200, data: { items: [], similar: [] } });
+  assert.deepEqual(plain(await result), { items: [], similar: [] });
+});
+
+function listsPage(calls) {
+  return load('pages/lists/index.js', {
+    '../../utils/api.js': { isLive: () => true, lookup: (q) => { calls.push(q); return Promise.resolve({ items: [], similar: [], coverage: { since: '2026-01-01', updatedAt: '2026-12-08T08:00:00+08:00' } }); } },
+    '../../utils/format.js': format, '../../utils/daywatch.js': daywatch,
+    '../../utils/cache.js': { readCache: () => null, writeCache() {}, cachedLabel: () => '' },
+  }, { getApp: () => ({ globalData: {} }), wx: { showToast() {} } });
+}
+
+test('查名单输入框截出半个表情时去掉半个字再查，不再一直转圈', async () => {
+  const calls = [];
+  const page = listsPage(calls);
+  const half = `${'某'.repeat(10)}科技有限公司😀`.slice(0, 17);
+  assert.equal(page.onInput({ detail: { value: half } }), `${'某'.repeat(10)}科技有限公司`);
+  assert.equal(page.data.name, `${'某'.repeat(10)}科技有限公司`);
+  // 正常输入不改输入框（返回 undefined）
+  assert.equal(page.onInput({ detail: { value: '某某科技😀有限公司' } }), undefined);
+  // 别处带进来的半个字，查询时也去掉
+  page.setData({ name: half });
+  page.query();
+  await flush();
+  assert.deepEqual(calls, [`${'某'.repeat(10)}科技有限公司`]);
+  assert.equal(page.data.looking, false);
+  assert.equal(page.data.lookupError, '');
+});
+
 test('别的读请求不变：照旧等 15 秒，超时按原来的规则重发', async () => {
   const h = https();
   const result = h.api.request('/api/v1/search', { q: '高企' });
@@ -258,6 +296,15 @@ test('名称最多 80 个字（超了截短加"…"）；表情不拆成半个�
   assert.equal(label(), '丙'.repeat(29));
 });
 
+test('previewDocs：事件通道交不过去（没有 emit 或出错）也照常打开结果页', async () => {
+  const opened = [];
+  const make = (eventChannel) => exporterWith([], [], { wx: { navigateTo: (o) => { opened.push(o.url); o.success({ eventChannel }); } } });
+  assert.equal(await make({}).previewDocs(['1'], { label: '截止' }), true);
+  assert.equal(await make({ emit() { throw new Error('坏了'); } }).previewDocs(['1'], { label: '截止', replaces: 1765180800123 }), true);
+  assert.equal(await make(undefined).previewDocs(['1'], { label: '截止' }), true);
+  assert.equal(opened.length, 3);
+});
+
 test('exportDocs：新记录替代给定的旧记录，存好后把新记录的编号告诉调用方', async () => {
   const added = []; const saved = [];
   const fs = { writeFile: (o) => o.success(), readdirSync: () => [], unlinkSync() {}, accessSync() {} };
@@ -279,6 +326,21 @@ test('exportDocs：新记录替代给定的旧记录，存好后把新记录的�
   });
   await broken.exportDocs(['12'], { format: 'xlsx', onSaved: (id) => failed.push(id) });
   assert.deepEqual(failed, []);
+});
+
+test('exportDocs：保存途中离开了结果页，不记这条，也不回报编号', async () => {
+  const added = []; const saved = []; const unlinked = [];
+  let here = true;
+  const fs = { writeFile: (o) => { here = false; o.success(); }, readdirSync: () => [], unlinkSync: (p) => unlinked.push(p), accessSync() {} };
+  const exporter = exporterWith([], [], {
+    api: { isLive: () => true, exportFile: () => Promise.resolve(new ArrayBuffer(4)) },
+    log: { add: (record) => { added.push(record); return true; } },
+    wx: { getFileSystemManager: () => fs, env: { USER_DATA_PATH: '/u' }, openDocument: (o) => o.success() },
+  });
+  assert.equal(await exporter.exportDocs(['12'], { format: 'xlsx', label: '截止', current: () => here, onSaved: (id) => saved.push(id) }), false);
+  assert.deepEqual(added, []);
+  assert.deepEqual(saved, []);
+  assert.equal(unlinked.length, 1);
 });
 
 function resultsPage(saved, nextId = () => undefined) {
@@ -332,6 +394,13 @@ test('结果页保存：导出记录用交过来的名称，替代交过来的�
   await bare.onShow();
   await bare.save();
   assert.equal(saved[4].opts.label, '本次所选文件目录');
+  const empty = resultsPage(saved);
+  empty.getOpenerEventChannel = () => ({});
+  empty.onLoad({ ids: '56' });
+  await empty.onShow();
+  await empty.save();
+  assert.equal(saved[5].opts.label, '本次所选文件目录');
+  assert.equal(saved[5].opts.replaces, undefined);
 });
 
 test('导出记录页：查看、查看当前结果都带上这条记录的名称和编号', () => {
@@ -351,6 +420,23 @@ test('导出记录页：查看、查看当前结果都带上这条记录的名�
   ]);
 });
 
+test('导出记录页转发：文件名最多 40 个字，按字符截，不把表情拆成半个；旧记录里的半个字去掉', () => {
+  const shared = [];
+  const records = [
+    { id: 1, label: `${'甲'.repeat(39)}😀😀`, ids: ['1'], format: 'xlsx', path: '/u/a.xlsx' },
+    { id: 2, label: `${'乙'.repeat(5)}😀`.slice(0, 6), ids: ['2'], format: 'docx', path: '/u/b.docx' },
+    { id: 3, label: '\uD83D', ids: ['3'], format: 'xlsx', path: '/u/c.xlsx' },
+  ];
+  const page = load('pages/files/index.js', {
+    '../../utils/api.js': { isLive: () => true }, '../../utils/format.js': { shortTime: () => '' },
+    '../../utils/exports.js': { list: () => records },
+    '../../utils/exporter.js': { exists: () => true, removeFiles: () => 0, previewDocs: () => Promise.resolve(true) },
+  }, { wx: { showToast() {}, shareFileMessage: (o) => shared.push(o.fileName) } });
+  page.onShow();
+  [0, 1, 2].forEach((index) => page.forward(event({ index })));
+  assert.deepEqual(shared, [`${'甲'.repeat(39)}😀.xlsx`, `${'乙'.repeat(5)}.docx`, '有据导出.xlsx']);
+});
+
 test('截止页导出一份：记录名称用这份文件的标题（超过 30 个字截短），不再都叫"截止"', () => {
   const previews = [];
   const page = load('pages/report/index.js', {
@@ -363,10 +449,12 @@ test('截止页导出一份：记录名称用这份文件的标题（超过 30 �
   page.exportOne(event({ id: '77', title: '关于申报高新技术企业的通知' }));
   page.exportOne(event({ id: '78', title: long }));
   page.exportOne(event({ id: '79' }));
+  page.exportOne(event({ id: '80', title: '  ' }));
   assert.deepEqual(plain(previews), [
     { ids: ['77'], opts: { label: '关于申报高新技术企业的通知' } },
     { ids: ['78'], opts: { label: `${long.slice(0, 30)}…` } },
     { ids: ['79'], opts: { label: '截止' } },
+    { ids: ['80'], opts: { label: '截止' } },
   ]);
   assert.match(read('pages/report/index.wxml'), /data-id="\{\{item\.docId\}\}" data-title="\{\{item\.title\}\}" catchtap="exportOne">导出<\/text>/);
 });
