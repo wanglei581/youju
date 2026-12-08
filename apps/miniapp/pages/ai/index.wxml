@@ -20,7 +20,7 @@
   </view>
 </view>
 
-<!-- 等后台回话时写"正在连接"（没有 AI 字样）；没连上（重试 90 秒以后）给"重试"和"联系客服"（方案第四节） -->
+<!-- 等后台回话时写"正在连接"（没有 AI 字样）；没连上（读数据重试到期限以后：云托管 90 秒，HTTPS 模式约 30 秒）给"重试"和"联系客服"（方案第四节） -->
 <view wx:if="{{waiting}}" class="card abilities abilities--first" aria-label="正在加载">
   <view class="sk sk-line"></view>
   <view class="sk sk-line sk-line--short"></view>

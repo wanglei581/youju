@@ -30,6 +30,35 @@ function noticeText(notice) {
   return String(notice || '').trim().replace(LABEL_HEAD, '');
 }
 
+// "已核对"一栏的说明按实际核对到的项写（12/08 走查：只核对到截止日期时也写"截止日期、支持方式已对照原文核对"，
+// 下面"正文里没找到"又列着支持方式）。后台核对项的 type：时间 = 截止日期，支持 = 支持方式；有认不出的项就用总的说法
+const VERIFIED_NAMES = [['时间', '截止日期'], ['支持', '支持方式']];
+function verifiedNote(verified) {
+  const types = verified.map((item) => item && item.type);
+  const known = (type) => VERIFIED_NAMES.some(([key]) => key === type);
+  if (!types.length || !types.every(known)) return '这一栏的内容已对照原文核对。';
+  return `${VERIFIED_NAMES.filter(([type]) => types.includes(type)).map(([, name]) => name).join('、')}已对照原文核对。`;
+}
+
+// 核对过的时间只写到分：后台给的带秒（如 16:00:00），其余样子原样显示
+function clock(time) {
+  const text = String(time || '').trim();
+  const m = /^(\d{2}):(\d{2})(?::\d{2}(?:\.\d+)?)?$/.exec(text);
+  return m ? `${m[1]}:${m[2]}` : text;
+}
+
+// 后台去掉了没通过原文逐字核对（找不到、对上多处、太短、带脱敏内容、格式不对）或和别的摘录重复的摘录时，给 warning "部分内容未通过校验"，
+// dropped 是去掉的条数。原来直接显示那句话，看不出是哪部分、其余还能不能信（12/08 走查）；后台的结果会缓存、
+// 旧结果里也还是那句，所以在这里换成说清楚的话。后台别的提示照原样显示；整份拒答时已经说了没有有效条目，不再显示
+const DROPPED_WARNING = '部分内容未通过校验';
+function warningText(result) {
+  const warning = typeof result.warning === 'string' ? result.warning.trim() : '';
+  if (!warning || result.refusal) return '';
+  if (warning !== DROPPED_WARNING) return warning;
+  const count = Number.isSafeInteger(result.dropped) && result.dropped > 0 ? ` ${result.dropped} ` : '几';
+  return `另有${count}句 AI 摘录没通过原文逐字核对，或和别的摘录重复，已去掉。`;
+}
+
 // 结果页（10/17 创始人试用后精简）：同一句原文只出现一次，标出它同时属于哪几类；
 // 只剩重复句的类别写"和「X」是同一句原文"；没摘到的类别合成一行（missingText），不再各占一张卡
 function resultView(result = {}) {
@@ -64,11 +93,12 @@ function resultView(result = {}) {
   });
   sections.forEach((section) => section.items.forEach((item) => { item.alsoInText = item.alsoIn.join('、'); }));
   return {
-    notice: result.notice || '', noticeText: noticeText(result.notice), refusal: result.refusal || '', warning: result.warning || '',
+    notice: result.notice || '', noticeText: noticeText(result.notice), refusal: result.refusal || '', warning: warningText(result),
     attachmentNotice: result.attachment_notice || '', disclosure: disclosureLine(result.disclosure),
     verified: (result.verified || []).map((item, index) => Object.assign({}, item, {
-      key: index, displayValue: [item.kind, item.value, item.time].filter(Boolean).join(' '),
+      key: index, displayValue: [item.kind, item.value, clock(item.time)].filter(Boolean).join(' '),
     })),
+    verifiedNote: verifiedNote(result.verified || []),
     sections: sections.filter((section) => !section.missing),
     missingText: sections.filter((section) => section.missing).map((section) => section.title).join('、'),
   };
