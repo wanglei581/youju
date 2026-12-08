@@ -153,14 +153,15 @@ function stopStartup(page) {
 
 // token.cancelled 为真时不再发新的重试（admin 先回了，接口服务这边就停，"正在连接"提示也跟着消失）。
 // opts.quiet：不显示页面上的"正在连接"提示（叫醒接口服务用）；opts.budget.until：到这个时间就不再发新的请求，
-// 默认从第一次发出算 90 秒，别人可以把它往后推（见 wake）
+// 默认从第一次发出算 90 秒，别人可以把它往后推（见 wake）；opts.noTimeoutRetry：超时不重发（见 lookup）
 function withRetry(attempt, method, token, opts) {
   let starting = false;
   const quiet = Boolean(opts && opts.quiet);
+  const noTimeoutRetry = Boolean(opts && opts.noTimeoutRetry);
   const budget = (opts && opts.budget) || { until: Date.now() + MAX_WAIT };
   const stopped = () => Boolean(token && token.cancelled);
   const run = (n) => attempt().catch((err) => {
-    if (method !== 'GET' || !err || !err.retryable || stopped()) throw err;
+    if (method !== 'GET' || !err || !err.retryable || (noTimeoutRetry && err.timeout) || stopped()) throw err;
     const delay = RETRY_DELAYS[Math.min(n, RETRY_DELAYS.length - 1)];
     if (Date.now() + delay >= budget.until) throw err;
     if (!starting && !quiet) { starting = true; startingRequests += 1; emitStartup(); }
@@ -314,13 +315,17 @@ function afterWake(send, ownLoading = true) {
   }, () => { finish(); throw expired; });
 }
 
+// options.timeout：这一次等多久（默认 15 秒）；options.noTimeoutRetry：超时不重发。这两项只用在不先问 admin 的读请求上
 function request(path, params, options) {
   const url = path + query(params);
   const method = (options && options.method) || 'GET';
   const data = options && options.data;
   const header = Object.assign(method === 'GET' ? {} : { 'content-type': 'application/json' }, options && options.header);
   if (method !== 'GET') return afterWake(() => requestOnce(url, method, data, header));
-  if (!adminRead(url, method)) return withRetry(() => requestOnce(url, method, data, header), method);
+  if (!adminRead(url, method)) {
+    const timeout = (options && options.timeout) || TIMEOUT;
+    return withRetry(() => requestOnce(url, method, data, header, undefined, timeout), method, null, { noTimeoutRetry: Boolean(options && options.noTimeoutRetry) });
+  }
   return new Promise((resolve, reject) => {
     const token = { cancelled: false };
     let settled = false;
@@ -564,7 +569,15 @@ function lists() {
 // 演示数据只对虚构的"演示科技有限公司"给出结果，页面会标明"演示数据"
 const DEMO_COMPANY = '演示科技有限公司';
 const DEMO_ENTRY = 'DemoDemoDemoDemoDemoDemoDemoDemo';
+// 查名单（HTTPS 模式）：最多等 30 秒，超时不重发，超时就提示"查询超时"；没连上、网关 502/503/504 照旧按通用规则重试
+const LOOKUP_TIMEOUT = 30000;
 function lookup(q) {
+  if (HTTPS) {
+    return request('/api/v1/lists/lookup', { q }, { timeout: LOOKUP_TIMEOUT, noTimeoutRetry: true }).catch((err) => {
+      if (err && err.timeout) err.message = '查询超时，请稍后再试';
+      throw err;
+    });
+  }
   if (isLive()) return request('/api/v1/lists/lookup', { q });
   const hit = q.replace(/\s+/g, '') === DEMO_COMPANY;
   const items = hit

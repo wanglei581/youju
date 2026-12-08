@@ -1,5 +1,5 @@
 const api = require('../../utils/api.js');
-const { exportDocs } = require('../../utils/exporter.js');
+const { exportDocs, RECORD_EVENT } = require('../../utils/exporter.js');
 // 包里有使用帮助时，页底放"数据说明 ›"：截止日期的几种写法写在帮助里（agy 第 3 轮）
 const { flags } = require('../../utils/pages.js');
 const { daysUntil } = require('../../utils/format.js');
@@ -66,6 +66,17 @@ Page({
     try { value = decodeURIComponent(value); } catch (e) { value = ''; }
     this.ids = value.split(',').filter(Boolean);
     this.taskId = String(q.taskId || '');
+    // 保存时导出记录用的名称、要替代的旧记录编号：exporter.previewDocs 用页面间的事件通道交过来（不放网址）；
+    // 没交过来就照旧用结果标题、新增一条
+    this.label = '';
+    this.replaces = undefined;
+    const channel = typeof this.getOpenerEventChannel === 'function' ? this.getOpenerEventChannel() : null;
+    if (channel && typeof channel.on === 'function') {
+      channel.on(RECORD_EVENT, (info) => {
+        this.label = info && typeof info.label === 'string' ? info.label.trim() : '';
+        this.replaces = info && Number.isSafeInteger(info.replaces) && info.replaces > 0 ? info.replaces : undefined;
+      });
+    }
     this.setData({ current: q.current === '1', advisor: q.mode === 'advisor' });
   },
   onShow() { this.visible = true; return this.restart(); },
@@ -127,7 +138,11 @@ Page({
     const stale = () => { if (this.visible && seq === this.seq) this.setData({ result: null, error: '内容已更新，请重新查看结果后保存。', changed: true }); };
     const job = this.data.advisor ? require('../../utils/data-tools.js').openResult(this.taskId, {
       task: { kind: result.kind, rowCount: result.rowCount }, current: () => this.visible && seq === this.seq,
-    }) : exportDocs(this.ids, { revision: result.revision, label: result.title, onStale: stale, current: () => this.visible && seq === this.seq });
+    }) : exportDocs(this.ids, {
+      revision: result.revision, label: this.label || result.title, replaces: this.replaces, onStale: stale, current: () => this.visible && seq === this.seq,
+      // 在这一页再保存（如再存一份 Word）时替代刚存的那条，不再多出一条同名记录
+      onSaved: (id) => { this.replaces = id; },
+    });
     return job.catch((err) => { if (this.visible && seq === this.seq && !err.cancelled) this.setData({ error: err.message }); })
       .then(() => { if (this.visible && seq === this.seq) this.setData({ saving: false }); });
   },

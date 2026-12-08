@@ -5,10 +5,10 @@ const { shortTime } = require('../../utils/format.js');
 
 const FORMAT_NAME = { xlsx: 'Excel', docx: 'Word' };
 
-// 转发时的文件名：去掉文件名里不能用的字符
+// 转发时的文件名：去掉文件名里不能用的字符；最多 40 个字，按字符截，不把表情拆成半个，旧记录里的半个字也去掉（12/08 审阅）
 function fileName(record) {
-  const base = (record.label || '有据导出').replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 40);
-  return `${base}.${record.format}`;
+  const chars = Array.from((record.label || '有据导出').replace(/[\\/:*?"<>|\s]+/g, '_')).filter((c) => !/^[\uD800-\uDFFF]$/.test(c));
+  return `${chars.slice(0, 40).join('') || '有据导出'}.${record.format}`;
 }
 
 // 导出记录只存在这台手机上（utils/exports.js）；演示模式显示演示数据
@@ -52,7 +52,8 @@ Page({
     const r = this.record(e);
     if (!r) { wx.showToast({ title: '演示数据，导出后可以打开', icon: 'none' }); return; }
     if (r.source === 'advisor') { wx.navigateTo({ url: `/pages/results/index?mode=advisor&taskId=${encodeURIComponent(r.taskId)}` }); return; }
-    if (Array.isArray(r.ids)) { previewDocs(r.ids, { current: true }); return; }
+    // 名称照旧；在结果页再保存时，新记录替代这一条
+    if (Array.isArray(r.ids)) { previewDocs(r.ids, { current: true, label: r.label, replaces: r.id }); return; }
     wx.showToast({ title: '旧记录缺少来源编号，请重新查询', icon: 'none' });
   },
 
@@ -82,8 +83,8 @@ Page({
       wx.navigateTo({ url: `/pages/results/index?mode=advisor&taskId=${encodeURIComponent(r.taskId)}` });
       return;
     }
-    // 新文件和记录存好后，新记录替代这一条（打开失败也替代）
-    previewDocs(r.ids, { current: true }).then(() => this.load());
+    // 在结果页保存后，新文件和记录替代这一条（打开失败也替代）；名称照旧
+    previewDocs(r.ids, { current: true, label: r.label, replaces: r.id }).then(() => this.load());
   },
 
   clearAll() {
