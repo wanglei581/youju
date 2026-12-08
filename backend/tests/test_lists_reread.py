@@ -10,6 +10,7 @@ import pytest
 from openpyxl import Workbook
 from openpyxl.styles import Font
 
+from tests.timing import fastest
 from youju.crawler.fetcher import FetchResult, PoliteFetcher
 from youju.lists import parser
 from youju.lists import service as list_service
@@ -106,14 +107,14 @@ def test_second_pass_only_when_the_whole_file_finds_nothing() -> None:
 
 def test_second_pass_headers_are_stricter() -> None:
     """第二遍的词也常出现在数据格里（agy 审阅 12/08），认表头比原来的严。"""
-    # 类别一列写着"保险机构"：第一行数据在原来的名称列上是机构名称，不当新表头；读出第一家以后
+    # 类别一列写着"参赛企业"：第一行数据在原来的名称列上是机构名称，不当新表头；读出第一家以后
     # 表头定下来，名称空着的行也不当新表头
     categories = [
         ["序号", "承担单位", "类别"],
-        ["1", "示例研究院", "保险机构"],
+        ["1", "示例研究院", "参赛企业"],
         ["2", "示例大学", "高校"],
-        ["3", "示例材料有限公司", "保险机构"],
-        ["4", "", "保险机构"],
+        ["3", "示例材料有限公司", "参赛企业"],
+        ["4", "", "参赛企业"],
         ["5", "示例电子有限公司", "企业"],
     ]
     assert _names(categories) == ["示例研究院", "示例大学", "示例材料有限公司", "示例电子有限公司"]
@@ -132,20 +133,30 @@ def test_second_pass_headers_are_stricter() -> None:
         ["2", "示例材料有限公司"],
     ]
     assert _names(pages) == ["示例科技有限公司", "示例材料有限公司"]
-    # 没有表头、只是类别一列写着"保险机构"的：不收"保险机构"
+    # 没有表头、只是类别一列写着"保险机构""银行机构"这类泛称的："保险机构"不是第二遍的表头字
+    # （类别列常写着它），不把类别列当名称列、不收这些泛称（独立审阅 12/08 第五轮）；写着"参赛
+    # 企业"（是表头字）的也不收
     assert (
         _names(
-            [["1", "示例保险股份有限公司", "保险机构"], ["2", "示例财产保险有限公司", "保险机构"]]
+            [
+                ["1", "示例保险股份有限公司", "保险机构"],
+                ["2", "示例银行股份有限公司", "银行机构"],
+                ["3", "示例信托有限公司", "金融机构"],
+            ]
         )
+        == []
+    )
+    assert (
+        _names([["1", "示例甲科技有限公司", "参赛企业"], ["2", "示例乙材料有限公司", "参赛企业"]])
         == []
     )
     # 单写"机构"的不认（网页排版表格的导航里常有）
     assert _names([["首页", "机构", "新闻"], ["", "示例科技有限公司", ""]]) == []
-    # 没有序号列的表：读出企业以后，名称空着、类别写着"保险机构"的行也不当新表头（不带"序号"格）
+    # 没有序号列的表：读出企业以后，名称空着、类别写着"参赛企业"的行也不当新表头（不带"序号"格）
     no_sequence = [
         ["承担单位", "类别"],
         ["示例研究院", "高校"],
-        ["", "保险机构"],
+        ["", "参赛企业"],
         ["示例大学", "高校"],
     ]
     assert _names(no_sequence) == ["示例研究院", "示例大学"]
@@ -179,11 +190,20 @@ def test_second_pass_header_must_end_with_the_words() -> None:
 def test_second_pass_data_rows_are_not_headers() -> None:
     """已经认了表头时，序号列上是数字、或者名称列上是机构名称（有信用代码的按代码算，和抽名称时
     一样）的是数据行，不当新表头——哪怕还没读出一家（agy 审阅 12/08 第三轮）。"""
-    rows = [["序号", "承担单位", "类别"], ["1", "", "保险机构"], ["2", "示例研究院", "高校"]]
+    rows = [["序号", "承担单位", "类别"], ["1", "", "参赛企业"], ["2", "示例研究院", "高校"]]
     assert _names(rows) == ["示例研究院"]
+    # 第一行的承担单位不是机构名称（政府部门）、类别写着"建设单位"：序号是数字，还是数据行，不当
+    # 拿不准的新表头停读
+    first_row = [
+        ["序号", "承担单位", "类别"],
+        ["1", "示例市某某局", "建设单位"],
+        ["2", "示例甲研究院", "高校"],
+        ["3", "示例乙有限公司", "企业"],
+    ]
+    assert _names(first_row) == ["示例甲研究院", "示例乙有限公司"]
     with_code = [
         ["承担单位", "统一社会信用代码", "类别"],
-        ["示例甲方经营部", "91330ABCDEFGHJKLMD", "保险机构"],
+        ["示例甲方经营部", "91330ABCDEFGHJKLMD", "参赛企业"],
         ["示例研究院", "", "高校"],
     ]
     assert _names(with_code) == ["示例甲方经营部", "示例研究院"]
@@ -216,12 +236,12 @@ def test_second_pass_new_table_header(monkeypatch) -> None:
         ["1", "示例乙研究院", "示例市某某局"],
     ]
     assert _names(sub_tables) == ["示例甲科技有限公司", "示例乙研究院"]
-    # 新表头在原来的名称列上恰好是"保险机构""参赛企业"这种过得了机构名称规则的表头字：照样是
-    # 新表头，不当数据行（agy 第四轮）
+    # 新表头在原来的名称列上恰好是"参赛企业"这种过得了机构名称规则的表头字：照样是新表头，不当
+    # 数据行（agy 第四轮）
     insurers = [
         ["序号", "项目", "承担单位"],
         ["1", "示例项目", "示例甲研究院"],
-        ["序号", "依托单位", "保险机构"],
+        ["序号", "依托单位", "参赛企业"],
         ["1", "示例乙研究院", "示例财产保险有限公司"],
     ]
     assert _names(insurers) == ["示例甲研究院", "示例乙研究院"]
@@ -236,8 +256,8 @@ def test_second_pass_new_table_header(monkeypatch) -> None:
         ("示例甲科技有限公司", None, None),
         ("示例乙经营部", "91330ABCDEFGHJKLMD", "示例市"),
     ]
-    # 同一张表里像表头、不带"序号"的行：分不清是另起的表头还是数据行，原来的名称列上有字的，
-    # 这张表后面先不读（读错列会把平台名记成上榜），到下一个带"序号"的表头为止（独立审阅 12/08）
+    # 同一张表里另起的表头（不带"序号"）、下面几行在它的名称列上有机构名称的，按新表头读：读的是
+    # 承担单位，不会接着按原来的列把平台名记成上榜（独立审阅 12/08；第五轮起看下面几行）
     sections = [
         ["项目名称", "承担单位"],
         ["示例项目", "示例甲科技有限公司"],
@@ -246,13 +266,13 @@ def test_second_pass_new_table_header(monkeypatch) -> None:
         ["序号", "承担单位"],
         ["1", "示例丙材料有限公司"],
     ]
-    assert _names(sections) == ["示例甲科技有限公司", "示例丙材料有限公司"]
+    assert _names(sections) == ["示例甲科技有限公司", "示例乙研究院", "示例丙材料有限公司"]
 
 
 def test_second_pass_repeated_header_and_page_fragments(monkeypatch) -> None:
     """和当前表头一模一样的行（分批的表每段重复的表头，不带"序号"）照旧按它读；PDF 续页开头只剩
-    "保险机构"这种类别字的一行（上一页没完的一行，下面几行这一列没有机构名称）不当新表头；带
-    "序号"格的行总是表头，哪怕原来的名称列上恰好是过得了机构名称规则的"推荐机构"（agy 审阅 12/08
+    "参赛企业"这种类别字的一行（只有一格有字、前面空着：上一页没完的一行）不当新表头；带"序号"
+    格的行总是表头，哪怕原来的名称列上恰好是过得了机构名称规则的"推荐机构"（agy 审阅 12/08
     第五轮）。"""
     repeated = [
         ["项目", "承担单位"],
@@ -261,7 +281,7 @@ def test_second_pass_repeated_header_and_page_fragments(monkeypatch) -> None:
         ["示例项目", "示例乙大学"],
     ]
     assert _names(repeated) == ["示例甲研究院", "示例乙大学"]
-    for fragment in (["", "保险机构"], ["", "", "保险机构"]):
+    for fragment in (["", "参赛企业"], ["", "", "参赛企业"]):
         tables = [
             [["承担单位", "类别"], ["示例甲研究院", "高校"]],
             [fragment, ["示例乙大学", "高校"]],
@@ -279,7 +299,7 @@ def test_second_pass_repeated_header_and_page_fragments(monkeypatch) -> None:
     # 名称），照旧接着用前面的表头读（agy 第六轮）
     tables = [
         [["序号", "承担单位", "类别"], ["1", "示例甲研究院", "高校"]],
-        [["原序号2", "", "保险机构"], ["3", "示例乙大学", "高校"], ["4", "示例丙有限公司", "高校"]],
+        [["原序号2", "", "参赛企业"], ["3", "示例乙大学", "高校"], ["4", "示例丙有限公司", "高校"]],
     ]
     monkeypatch.setattr(
         parser, "_read_pdf", lambda data: {"pages": 2, "tables": tables, "has_text": True}
@@ -296,20 +316,20 @@ def test_second_pass_repeated_header_and_page_fragments(monkeypatch) -> None:
         ["1", "示例乙大学", "示例丙研究院"],
     ]
     assert _names(sub_header) == ["示例甲研究院", "示例乙大学"]
-    # 读出企业以后，原来的名称列上不是机构名称、别的格像表头的行：分不清是另起的表头还是数据行，
-    # 这张表后面先不读（宁可少读，不读错，同上面的 sections）
+    # 读出企业以后，像表头的行下面几行在它的名称列上没有机构名称：是类别一列恰好写着第二遍词的
+    # 数据行，照旧往下读（agy 第五轮建议、合规审阅第五轮）
     ambiguous = [
         ["承担单位", "类别"],
         ["示例甲研究院", "高校"],
-        ["示例市某某局", "保险机构"],
+        ["示例市某某局", "参赛企业"],
         ["示例乙大学", "高校"],
     ]
-    assert _names(ambiguous) == ["示例甲研究院"]
+    assert _names(ambiguous) == ["示例甲研究院", "示例乙大学"]
 
 
 def test_second_pass_looks_only_a_few_rows_ahead(monkeypatch) -> None:
-    """每一行没完的续行只往下看几行（_SUPPORT_ROWS），不把后面整张表复制一遍：十万行这样的行
-    不能越读越慢（agy 审阅 12/08 第六轮）。"""
+    """像表头的行只往下看几行（_SUPPORT_ROWS），不把后面整张表复制一遍：十万行这样的行不能越读
+    越慢（agy 审阅 12/08 第六轮）。"""
     seen: list[int] = []
     real = parser._supported
 
@@ -318,7 +338,7 @@ def test_second_pass_looks_only_a_few_rows_ahead(monkeypatch) -> None:
         return real(following, indices)
 
     monkeypatch.setattr(parser, "_supported", spy)
-    rows = [["承担单位", "类别"], *([["", "保险机构"]] * 200), ["示例甲研究院", "高校"]]
+    rows = [["承担单位", "类别"], ["示例甲研究院", "高校"], *([["示例人员", "参赛企业"]] * 200)]
     assert _names(rows) == ["示例甲研究院"]
     assert len(seen) == 200
     assert max(seen) <= parser._SUPPORT_ROWS * 4
@@ -352,12 +372,13 @@ def test_second_pass_stops_at_another_tables_header(monkeypatch) -> None:
     # 只有整格就是"序号"的才算表头行：备注里写着"原序号3"的数据行照常读
     remarks = [["承担单位", "备注"], ["示例甲研究院", "原序号3"], ["示例乙大学", ""]]
     assert _names(remarks) == ["示例甲研究院", "示例乙大学"]
-    # 先不读的地方（别的表里）像表头的行不算新表头：个人名单的续页开头只剩"保险机构"一格、
-    # 下面的"所在单位"是机构名称，也不接着读；第一张表就是个人名单的也一样（agy 第六轮）
+    # 先不读的地方（别的表里）像表头的行：个人名单的续页开头只剩"参赛企业"一格的、序号列上是
+    # 数字的（个人名单的数据行，"所在单位"恰好写着"参赛企业"），都不接着读；第一张表就是个人名单
+    # 的也一样（agy 第六轮）
     tables = [
         [["承担单位", "类别"], ["示例甲研究院", "高校"]],
         [["序号", "姓名", "所在单位"], ["1", "示例人员", "示例乙有限公司"]],
-        [["", "", "保险机构"], ["2", "示例人员", "示例丙有限公司"]],
+        [["", "", "参赛企业"], ["2", "示例人员", "示例丙有限公司"]],
     ]
     monkeypatch.setattr(
         parser, "_read_pdf", lambda data: {"pages": 3, "tables": tables, "has_text": True}
@@ -365,12 +386,190 @@ def test_second_pass_stops_at_another_tables_header(monkeypatch) -> None:
     assert [e.name for e in parse_attachment(b"%PDF-1.7 sample", "pdf")] == ["示例甲研究院"]
     people = [
         ["序号", "姓名", "所在单位"],
-        ["1", "示例人员", "保险机构"],
+        ["1", "示例人员", "参赛企业"],
         ["2", "示例人员", "示例丙有限公司"],
     ]
     assert _names(people) == []
     # 后面拿得准的表头（带"序号"格）、有第二遍名称列的，接着读
     assert _names([*people, ["序号", "依托单位"], ["1", "示例丁研究院"]]) == ["示例丁研究院"]
+
+
+def test_second_pass_two_row_headers_and_lists_after_other_tables(monkeypatch) -> None:
+    """先不读的时候，不带"序号"的表头行下面几行在它的名称列上有机构名称的，当新表头接着读：两行的
+    表头（"序号"上下合并、名称列在第二行）、个人名单或文件清单后面接着的名单（agy 审阅 12/08 第七轮、
+    两位独立审阅第五轮：只认带"序号"的表头时这些都读不出）。"""
+    two_rows = [
+        ["序号", "项目信息", None],
+        [None, "项目名称", "承担单位"],
+        ["1", "示例项目", "示例甲科技有限公司"],
+    ]
+    assert _names(two_rows) == ["示例甲科技有限公司"]
+    workbook = Workbook()
+    sheet = workbook.active
+    for row in (["序号", "项目信息", None], [None, "项目名称", "承担单位"]):
+        sheet.append(row)
+    sheet.append([1, "示例项目", "示例甲科技有限公司"])
+    sheet.append([2, "示例项目二", "示例乙研究院"])
+    sheet.merge_cells("A1:A2")
+    sheet.merge_cells("B1:C1")
+    output = BytesIO()
+    workbook.save(output)
+    assert [e.name for e in parse_attachment(output.getvalue(), "xlsx")] == [
+        "示例甲科技有限公司",
+        "示例乙研究院",
+    ]
+    after_people = [
+        ["序号", "姓名", "所在单位"],
+        ["1", "示例人员", "示例丙大学"],
+        ["项目", "承担单位"],
+        ["示例项目", "示例甲科技有限公司"],
+    ]
+    assert _names(after_people) == ["示例甲科技有限公司"]
+    tables = [
+        [["序号", "文件名称", "文号"], ["1", "示例文件", "示例文号1号"]],
+        [["依托单位", "平台名称"], ["示例乙研究院", "示例平台"]],
+    ]
+    monkeypatch.setattr(
+        parser, "_read_pdf", lambda data: {"pages": 2, "tables": tables, "has_text": True}
+    )
+    assert [e.name for e in parse_attachment(b"%PDF-1.7 sample", "pdf")] == ["示例乙研究院"]
+
+
+def test_second_pass_other_tables_without_sequence(monkeypatch) -> None:
+    """不带"序号"、没有第二遍名称列，但有一格就是"姓名""所在单位"这类字的行，也是别的表的表头：
+    PDF 后面一张专家名单、标题行下面的个人名单，不接着按前面的名称列读（独立审阅、agy 审阅 12/08
+    第五、七轮）。"""
+    tables = [
+        [["序号", "牵头单位"], ["1", "示例甲科技有限公司"], ["2", "示例乙研究院"]],
+        [["专家", "所在单位"], ["示例人员", "示例丙大学"], ["示例人员", "示例丁研究院"]],
+    ]
+    monkeypatch.setattr(
+        parser, "_read_pdf", lambda data: {"pages": 2, "tables": tables, "has_text": True}
+    )
+    assert [e.name for e in parse_attachment(b"%PDF-1.7 sample", "pdf")] == [
+        "示例甲科技有限公司",
+        "示例乙研究院",
+    ]
+    titled = [["2026年建设单位"] * 2, ["所在单位", "姓名"], ["示例丙大学", "示例人员"]]
+    assert _names(titled) == []
+
+
+def test_second_pass_unsupported_header_at_a_table_start(monkeypatch) -> None:
+    """新表的开头（这张表里还没读出企业）像表头、下面几行在它的名称列上又没有机构名称的行（牵头
+    单位是政府部门）：分不清，原来的名称列上有字的后面先不读，不接着按前一张表的列把"配合单位"
+    记成上榜（独立审阅 12/08 第五轮）。"""
+    tables = [
+        [
+            ["序号", "推荐单位", "依托单位"],
+            ["1", "示例市某某局", "示例甲科技有限公司"],
+            ["2", "示例市某某局", "示例乙研究院"],
+        ],
+        [
+            ["项目名称", "牵头单位", "配合单位"],
+            ["示例任务", "示例市某某委员会", "示例丙科技有限公司"],
+            ["示例任务", "示例市某某局", "示例丁科技有限公司"],
+        ],
+    ]
+    monkeypatch.setattr(
+        parser, "_read_pdf", lambda data: {"pages": 2, "tables": tables, "has_text": True}
+    )
+    assert [e.name for e in parse_attachment(b"%PDF-1.7 sample", "pdf")] == [
+        "示例甲科技有限公司",
+        "示例乙研究院",
+    ]
+    same_table = [
+        ["备注", "项目名称", "项目单位"],
+        ["续建", "示例攻关项目", "示例人员"],
+        [],
+        ["项目名称", "牵头单位", "配合单位"],
+        ["示例任务", "示例市某某委员会", "示例丙科技有限公司"],
+    ]
+    assert _names(same_table) == []
+
+
+def test_second_pass_category_words_and_same_column() -> None:
+    """类别一列写着第二遍的词（"建设单位""参赛企业"）的数据行：这张表里已经读出企业的照旧往下读；
+    只有一格有字、前面空着的行不当表头，不把类别列当成名称列（"国有企业"这类泛称不收）；名称列
+    和当前一样的新表头照样读（两位独立审阅 12/08 第五轮）。"""
+    person = [
+        ["申报主体", "项目名称", "类别"],
+        ["示例甲材料有限公司", "示例项目", "建设单位"],
+        ["示例人员", "示例项目", "建设单位"],
+        ["示例乙科技有限公司", "示例项目", "运营单位"],
+    ]
+    assert _names(person) == ["示例甲材料有限公司", "示例乙科技有限公司"]
+    fragment = [
+        ["申报主体", "类型"],
+        ["", "参赛企业"],
+        ["示例甲材料有限公司", "国有企业"],
+        ["示例乙科技有限公司", "民营企业"],
+    ]
+    assert _names(fragment) == ["示例甲材料有限公司", "示例乙科技有限公司"]
+    same_column = [
+        ["项目承担单位", "联系人"],
+        ["示例甲研究院", "示例人员"],
+        ["示例乙大学", "示例人员"],
+        ["附件2 示例名单"],
+        ["牵头单位"],
+        ["示例丙大学"],
+        ["示例丁科技有限公司"],
+    ]
+    assert _names(same_column) == ["示例甲研究院", "示例乙大学", "示例丙大学", "示例丁科技有限公司"]
+    # 表头下面又一行同一列的表头、再下面几行是说明：名称列没变，照样按它读，不当拿不准的行停读
+    second_row = [
+        ["承担单位", "类别"],
+        ["牵头单位（盖章）", "备注"],
+        ["（以下按笔画排序）", ""],
+        ["（排名不分先后）", ""],
+        ["", "示例说明"],
+        ["示例甲研究院", "高校"],
+        ["示例乙科技有限公司", "企业"],
+    ]
+    assert _names(second_row) == ["示例甲研究院", "示例乙科技有限公司"]
+
+
+def test_second_pass_restarts_only_with_names_below() -> None:
+    """先不读的时候（别的表里），像表头的行要下面几行在它的名称列上有机构名称才接着读：个人名单里
+    序号空着的续行、备注写着"建设单位"的，下面几行备注是"无"，不解开（再往下备注里偶尔有企业名
+    也不收）；和当前表头一模一样的行（原来那张表接着往下）照旧接着读，下面几行是政府部门也一样。"""
+    people = [
+        ["序号", "承担单位"],
+        ["1", "示例甲研究院"],
+        ["序号", "姓名", "所在单位", "备注"],
+        ["2", "示例人员", "示例丙大学", "无"],
+        ["", "示例人员", "示例丁大学", "建设单位"],
+        ["3", "示例人员", "示例戊大学", "无"],
+        ["4", "示例人员", "示例己大学", "无"],
+        ["5", "示例人员", "示例庚大学", "无"],
+        ["6", "示例人员", "示例辛大学", "示例壬科技有限公司"],
+    ]
+    assert _names(people) == ["示例甲研究院"]
+    repeated = [
+        ["承担单位", "类别"],
+        ["示例甲研究院", "高校"],
+        ["序号", "姓名", "所在单位"],
+        ["1", "示例人员", "示例丙大学"],
+        ["承担单位", "类别"],
+        ["示例市某某局", "政府部门"],
+        ["示例市某某委员会", "政府部门"],
+        ["示例县某某局", "政府部门"],
+        ["示例乙科技有限公司", "企业"],
+    ]
+    assert _names(repeated) == ["示例甲研究院", "示例乙科技有限公司"]
+
+
+def test_header_marks_are_stripped_from_the_end() -> None:
+    """表头格末尾的标记从后往前去掉：结果和以前的正则一样，很长一串标记后面跟一个字的格也很快
+    （agy 审阅 12/08 第七轮：用"[^…]+$"正则要试很久）。"""
+    assert parser._strip_marks("承担单位*：") == "承担单位"
+    assert parser._strip_marks("序号") == "序号"
+    assert parser._strip_marks("-*-") == ""
+    assert parser._strip_marks("Ａ１*") == ""
+    assert parser._strip_marks("A1*") == "A1"
+    long_cell = "-" * 200_000 + "1"
+    for check in (parser._second_header_index, parser._sequence_header, parser._foreign_header):
+        _, seconds = fastest(check, [long_cell], limit=0.5)
+        assert seconds < 0.5
 
 
 def _wide_xlsx(rows: list[list[object]], width: int = 16_000, blank_rows: int = 0) -> bytes:
@@ -684,14 +883,13 @@ def test_reread_fetch_failure_is_retried_later(session) -> None:
     [
         (FetchResult("", "http_error", http_status=503, error="HTTP 503"), True),
         (FetchResult("", "http_error", http_status=429, error="HTTP 429"), True),
-        (FetchResult("", "deadline", error="到了这一轮的期限"), True),
         (FetchResult("", "http_error", http_status=404, error="HTTP 404"), False),
         (FetchResult("", "http_error", http_status=410, error="HTTP 410"), False),
         (FetchResult("", "robots_disallowed", error="robots.txt 不允许抓取该页面"), False),
     ],
 )
 def test_reread_gone_link_is_not_retried(session, response, retried) -> None:
-    """重读时只有临时的抓取失败（网站出错、限流、到期）按平常的抓取失败记、6 小时后再试；链接已经
+    """重读时只有临时的抓取失败（网站出错、限流）按平常的抓取失败记、6 小时后再试；链接已经
     没了（404、410）、robots 不让抓的，原状态照旧、原因后面记上，不再重读——不然以前读不出的旧
     链接都会变成每 6 小时试一次（agy 审阅 12/08 第三轮）。"""
     url = "https://kjt.example.gov.cn/files/2026-gone.xlsx"
@@ -713,6 +911,25 @@ def test_reread_gone_link_is_not_retried(session, response, retried) -> None:
     session.commit()
     parse_lists(session, fetcher=fake)
     assert fake.calls == ([url, url] if retried else [url])
+
+
+def test_reread_at_the_deadline_is_left_for_next_round(session) -> None:
+    """重读时到了这一轮的期限（取页器设了期限时）：不写库、不算读了，留在重读的队里下一轮再读，
+    不变成平常的抓取失败（那样 6 小时后就不受每轮重读份数的限制了；agy 审阅 12/08 第七轮）。"""
+    url = "https://kjt.example.gov.cn/files/2026-round-end.xlsx"
+    document = _direct_list(session, url, date(2026, 11, 2), "empty", LEGACY_NO_TABLE)
+    fake = FakeFetcher({url: FetchResult(url, "deadline", final_url=url, error="到了这一轮的期限")})
+
+    report = parse_lists(session, fetcher=fake)
+    assert (report.rereads, report.rereads_pending) == (0, 1)
+    record = session.query(ListParse).filter_by(document_id=document.id).one()
+    assert (record.status, record.failure_reason) == ("empty", LEGACY_NO_TABLE)
+    fake.responses[url] = _ok(url, _PROJECTS)
+    report = parse_lists(session, fetcher=fake)
+    assert (report.rereads, report.rereads_pending) == (1, 0)
+    record = session.query(ListParse).filter_by(document_id=document.id).one()
+    assert (record.status, record.entry_count) == ("ok", 1)
+    assert fake.calls == [url, url]
 
 
 def test_rereads_are_newest_first_and_limited(session, monkeypatch) -> None:
@@ -869,6 +1086,29 @@ def test_late_block_words_in_a_short_page_are_read_like_main(session) -> None:
     for page in pages:
         record = session.query(ListParse).filter_by(source_url=page).one()
         assert (record.status, record.entry_count) == ("ok", 1)
+
+
+def test_late_block_words_keep_a_parse_failure(session) -> None:
+    """附件网址回了一个很短的网页、验证码这类字在 1000 字以后：读的时候出错的照旧记出错（和 main
+    一样，"解析失败"的 6 小时后再试），不改成不再读的验证页（合规审阅 12/08 第五轮）。"""
+    page = "https://kjt.example.gov.cn/art/2026/11/2/art_lateerr.html"
+    attachment = "https://kjt.example.gov.cn/files/2026-lateerr.xlsx"
+    text = f"<html><body>{'<p>示例</p>' * 110}<p>请输入验证码</p></body></html>"
+    assert text.index("验证码") > 1000 and len(text) <= 2000
+    _notice(session, page, attachment)
+    fake = FakeFetcher(
+        {
+            page: FetchResult(page, "ok", final_url=page, text="<p>名单见附件</p>"),
+            attachment: FetchResult(
+                attachment, "ok", final_url=attachment, text=text, content=text.encode()
+            ),
+        }
+    )
+
+    parse_lists(session, fetcher=fake)
+    record = session.query(ListParse).filter_by(source_url=attachment).one()
+    assert record.status == "failed"
+    assert record.failure_reason.startswith("解析失败")
 
 
 def test_reread_throttled_again_is_retried_later(session) -> None:
@@ -1162,10 +1402,11 @@ def test_attachment_and_detail_page_are_reread(session) -> None:
     )
 
 
-def test_throttled_attachment_pauses_the_site(session) -> None:
-    """附件被"访问过于频繁"挡回（12/08 浙江就是附件这条路）：同一网站的下一个附件这一轮不下、不写
-    库、算在"待下次"里，后面通知的详情页在这个网站上的也不去；别的网站照常，下一轮再读（独立审阅
-    12/08 第四轮）。"""
+@pytest.mark.parametrize("http_429", [False, True])
+def test_throttled_attachment_pauses_the_site(session, http_429) -> None:
+    """附件被"访问过于频繁"挡回（12/08 浙江就是附件这条路）、或者回 HTTP 429：同一网站的下一个附件
+    这一轮不下、不写库、算在"待下次"里，后面通知的详情页在这个网站上的也不去；别的网站照常，下一轮
+    再读（独立审阅 12/08 第四轮；429 是两位审阅第五、七轮提的）。"""
     page = "https://www.example.gov.cn/art/2026/11/2/art_3.html"
     first = "https://kjt.example.gov.cn/files/2026-q1.xlsx"
     second = "https://kjt.example.gov.cn/files/2026-q2.xlsx"
@@ -1176,7 +1417,11 @@ def test_throttled_attachment_pauses_the_site(session) -> None:
     fake = FakeFetcher(
         {
             page: FetchResult(page, "ok", final_url=page, text="<p>名单见附件</p>"),
-            first: FetchResult(first, "ok", final_url=first, text="访问过于频繁，请稍后再试"),
+            first: (
+                FetchResult(first, "http_error", final_url=first, http_status=429, error="HTTP 429")
+                if http_429
+                else FetchResult(first, "ok", final_url=first, text="访问过于频繁，请稍后再试")
+            ),
             second: _ok(second, _PROJECTS),
             blocked_page: FetchResult(blocked_page, "ok", final_url=blocked_page, text=_PAGE_TABLE),
             other: _ok(other, _PROJECTS),

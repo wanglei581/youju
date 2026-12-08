@@ -69,7 +69,8 @@ _PROTECTED = re.compile(r"验证码|人机验证|安全验证|访问过于频繁
 # _fetch）。以前和验证码页一样记"暂不支持防护页或验证码"、不再重试，这样记下的重读一次
 # （_rereadable）。只认很短的回复（_THROTTLE_MAX_CHARS 字以内），而且整个回复里没有验证码这类字
 # （_NOT_THROTTLE）；长网页里带这几个字的和以前一样按防护页记。这些字和以前一样看前 1000 字；很短
-# 的回复在 1000 字以后才有的，先照常读，一条也没读出再按整段算（见 _blocked：main 读得出的照旧读出）
+# 的回复在 1000 字以后才有的，先照常读，一条也没读出再按整段算（见 _blocked：main 读得出的照旧读出；
+# 读的时候出错的照旧记出错，只有被限流的改记限流）。回 HTTP 429 的也这一轮不再向这个网站下载
 _THROTTLED = re.compile(r"访问过于频繁")
 _NOT_THROTTLE = re.compile(r"验证码|人机验证|安全验证|异常访问")
 _THROTTLE_MAX_CHARS = 2000
@@ -366,9 +367,13 @@ def _parse_source(
         _save(session, doc, url, kind, classification, None, "非政府网站", reread=reread)
         return True
     response = _fetch(fetcher, url, paused)
-    if response.status == "site_paused":
+    if response.status == "site_paused" or (reread and response.status == "deadline"):
+        # 网站这一轮停取了；重读时到了这一轮的期限（取页器设了期限时）：不写库，留到下一轮
         return False
     if response.status != "ok":
+        if response.status == "http_error" and response.http_status == 429:
+            # 回 HTTP 429（太快）和"访问过于频繁"一样，这一轮不再向这个网站下载
+            _pause(paused, (url, response.final_url or url), "HTTP 429")
         reason = (
             "文件超过20MB"
             if response.status == "too_large"
@@ -422,7 +427,11 @@ def _parse_source(
                 else f"解析失败：{name or exc.__class__.__name__}"
             )
         if not entries and len(text) <= _THROTTLE_MAX_CHARS:
-            blocked = _blocked(text, text)
+            late = _blocked(text, text)
+            # 读的时候出错的照旧记出错（和 main 一样，"解析失败"的 6 小时后再试），只有被限流的改记
+            # 限流：不把会再试的变成不再读
+            if late == THROTTLED_REASON or failure is None:
+                blocked = late
     if blocked == THROTTLED_REASON:
         _pause(paused, (url, response.final_url or url), "访问过于频繁")
         _save(
