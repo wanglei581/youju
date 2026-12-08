@@ -175,9 +175,15 @@ def test_auto_merge_default_off(monkeypatch, caplog):
 
     monkeypatch.delenv("YOUJU_REPOST_AUTO_MERGE", raising=False)
     assert Settings(_env_file=None).repost_auto_merge is False
+    # 代码里直接给 bool（测试里常这样开）照样认
+    assert Settings(_env_file=None, repost_auto_merge=True).repost_auto_merge is True
+    assert Settings(_env_file=None, repost_auto_merge=False).repost_auto_merge is False
     for value, on in (("1", True), ("0", False), ("", False)):
         monkeypatch.setenv("YOUJU_REPOST_AUTO_MERGE", value)
-        assert Settings(_env_file=None).repost_auto_merge is on, value
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="youju.config"):
+            assert Settings(_env_file=None).repost_auto_merge is on, value
+        assert "YOUJU_REPOST_AUTO_MERGE" not in caplog.text, value
     # 只认 0 和 1（和 D-135 的开关一样）：写成别的值按关处理、记一行，配置照样读得出来，
     # 本机 worker 不会因为手改错一个开关就起不来；写的值不回显
     for value in ("true", "2", "开启了", " 1", "yes"):
