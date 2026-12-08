@@ -49,6 +49,7 @@ from .test_attachments import (
     obj,
     run,
 )
+from .timing import fastest
 
 BASE = "https://kjt.ln.gov.cn/files/"
 SCAN = make_pdf(images=((0, 0, 300, 200),))  # 整页是图片：扫描件
@@ -1962,11 +1963,9 @@ def test_mask_amounts_skip_body_rules_and_more_column_labels() -> None:
 
 
 def test_clean_is_linear_on_long_runs_of_spaces() -> None:
-    import time
-
-    started = time.monotonic()
-    assert at.clean("甲" + chr(0x3000) * 40000 + "乙") == "甲 乙"  # 以前要 5 秒
-    assert time.monotonic() - started < 0.5
+    out, took = fastest(at.clean, "甲" + chr(0x3000) * 40000 + "乙", limit=0.5)
+    assert out == "甲 乙"
+    assert took < 0.5  # 以前要 5 秒
 
 
 def test_clean_joins_vertical_text_and_maps_symbol_fonts() -> None:
