@@ -87,17 +87,26 @@ _SECOND_LIST_ENDINGS = tuple(f"{term}名单" for term in _NAME_HEADERS_MORE)
 _FOREIGN_HEADERS = ("姓名", "所在单位", "工作单位", "推荐单位", "主管部门", "职称", "职务", "专家")
 # 第二遍：表头字的结尾（见 _header_word）
 _HEADER_WORD_ENDINGS = ("单位", "企业", "机构", "名称", "高校", "院校")
-# 第二遍：两行表头的第二行在名称列上写的、只说名称的字（"承担单位"跨两列，下面分"名称""地址"），
-# 见 _header_second_row
-_NAME_SUBHEADERS = (
-    "名称",
-    "全称",
-    "单位名称",
-    "单位全称",
-    "企业名称",
-    "企业全称",
-    "机构名称",
-    "机构全称",
+# 第二遍：两行表头的第二行在名称列上写的、只说名称的字（"承担单位"跨两列，下面分"名称""地址"；
+# "申报主体"下面分"主体名称""地址"），见 _header_second_row。前面是"项目""产品"这类的不算：
+# "项目及承担单位"下面的"项目名称"说的是项目
+_NAME_SUBHEADERS = tuple(
+    f"{word}{tail}"
+    for word in (
+        "",
+        "单位",
+        "企业",
+        "机构",
+        "主体",
+        "公司",
+        "高校",
+        "院校",
+        "学校",
+        "医院",
+        "组织",
+        "中文",
+    )
+    for tail in ("名称", "全称")
 )
 # 第二遍：类别一列常写的泛称（"国有企业""民营企业""金融机构""高新技术企业"）过得了机构名称规则，
 # 但不是哪一家，不当机构名称（_org_name）。有信用代码的也不当：类别一列被认成名称列时，同一行的
@@ -452,11 +461,29 @@ def _header_second_row(
     current: list[str], indices: tuple[int, int | None, int | None, int | None]
 ) -> bool:
     """第二遍：紧跟在当前表头下面的这一行（像表头）是两行的表头的第二行——名称列上空着（"项目负责人"
-    下面分"姓名""职称"），或只写着"名称""单位名称"这种只说名称的字（_NAME_SUBHEADERS："承担单位"
-    跨两列，下面分"名称""地址"）。别的表头字不算：个人名单里的"所在单位""毕业院校"，可能另起一张表
-    的"项目名称"（agy 审阅 12/08 第十三轮）。current 是规范化以后的各格（normalize_name）。"""
+    下面分"姓名""职称"），或只写着"名称""单位名称""主体名称"这种只说名称的字（_NAME_SUBHEADERS；
+    去掉括号里的说明和前后的标记，"/"分开的有一段是就算："承担单位"跨两列，下面分"名称""地址"）。
+    别的表头字不算：个人名单里的"所在单位""毕业院校"，说项目的"项目名称"（agy 审阅 12/08 第十三、
+    十四轮）。current 是规范化以后的各格（normalize_name）。"""
     name = current[indices[0]] if indices[0] < len(current) else ""
-    return not name or _bare_header(name) in _NAME_SUBHEADERS
+    return not name or any(
+        _trim_marks(part) in _NAME_SUBHEADERS for part in _HEADER_NOTE.sub("", name).split("/")
+    )
+
+
+def _trim_marks(text: str) -> str:
+    """去掉前后的标记（必填的"*"等，不是汉字、英文字母、数字的字）。"""
+    start = 0
+    while start < len(text) and not _word_char(text[start]):
+        start += 1
+    return _strip_marks(text[start:])
+
+
+def _same_group(headers: list[str], name_i: int, column: int) -> bool:
+    """第二遍：表头第一行里 column 和名称列 name_i 是同一组合并的格——column 在名称列右边，中间到
+    column 为止第一行都空着（"项目及承担单位"跨两列，下面分"名称""承担单位"：第二行的"承担单位"
+    才是名称列；"联合体成员"另起一组，下面的"建设单位"不是）。"""
+    return column > name_i and not any(headers[name_i + 1 : column + 1])
 
 
 def _numbered(cells: list[str], column: int | None) -> bool:
@@ -601,11 +628,12 @@ def _rule_entries(
       地区列用第一行的再看、再读，_inherit；个人名单后面接着的名单）；
     - 正在读的时候：当前表头下的数据行（_data_row）、分节行（_section_row："一、参赛企业"，合并成
       一格的也是）和带"序号"的表头紧跟着的两行表头的第二行（_header_second_row，名称列上空着或只写
-      着"名称"："联合体成员"下面分"建设单位""运营单位"）不当新表头；名称列和当前一样的当新表头
-      （读的还是这一列）；下面几行在它的名称列上有机构名称的当新表头；没有的不当表头——这张表里
-      已经读出企业的照旧往下读（多半是类别一列恰好写着第二遍词的数据行），还没读出的（新表的开头）
-      原来的名称列上有字、或者原来的名称列上是"配合单位""合作企业""项目名称"这种表头字
-      （_header_word）的，分不清或就是另一张表，后面先不读（读错列会把别的名称记成上榜）。
+      着"名称"："联合体成员"下面分"建设单位""运营单位"）不当新表头——第二行的名称列和原来的名称列是
+      同一组合并的格的（_same_group："项目及承担单位"下面分"名称""承担单位"）除外；名称列和当前
+      一样的当新表头（读的还是这一列）；下面几行在它的名称列上有机构名称的当新表头；没有的不当
+      表头——这张表里已经读出企业的照旧往下读（多半是类别一列恰好写着第二遍词的数据行），还没读出的
+      （新表的开头）原来的名称列上有字、或者原来的名称列上是"配合单位""合作企业""项目名称"这种
+      表头字（_header_word）的，分不清或就是另一张表，后面先不读（读错列会把别的名称记成上榜）。
     还没有表头时，像表头的行（只剩一格的除外）就当表头。机构名称在第二遍不收"国有企业"这类泛称
     （_org_name）。
     starts：几张表连在一起读时（PDF 各页的表）每张表第一行的行号，到了就重新算"读出过企业"：
@@ -680,6 +708,7 @@ def _rule_entries(
                             previous == header_row
                             and _sequence_header(headers or [])
                             and _header_second_row(current, indices)
+                            and not _same_group(headers or [], indices[0], name_index)
                         )
                     ):
                         name_index = None
