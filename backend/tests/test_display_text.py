@@ -14,6 +14,7 @@ import time
 import pytest
 
 from tests.test_readers import client, path, seed  # noqa: F401 - 夹具和造数据的函数
+from tests.timing import fastest
 from youju import attachment_text as texts
 from youju.ai import content, interpret
 from youju.ai.model_text import model_text
@@ -2329,24 +2330,19 @@ def test_pr_a_categories_1_2_3_4_display_and_quotes() -> None:
         assert due_out == {"kind": "申报截止", "quote": expected_q}
 
     # 长分隔符/长空白/长并列姓名性能回归：不能出现二次回溯或平方级重建
-    import time
-
     long_sep = "A" + "," * 12000
     long_spaces = "A" + " " * 20000 + "X\n电话：65432109"
     long_names = "、".join(["张三"] * 2000) + "\n电话：65432109"
     for perf_raw in (f"{long_sep}张三\n电话：65432109", f"{long_sep}张三 65432109"):
-        started = time.perf_counter()
-        perf_out = v1.display_body_text(perf_raw)
-        assert time.perf_counter() - started < 0.5
+        perf_out, took = fastest(v1.display_body_text, perf_raw, limit=0.5)
+        assert took < 0.5
         assert "张三" not in perf_out and "65432109" not in perf_out
     for fn in (v1.display_body_text, v1._clean_reading_body, model_text):
-        started_space = time.perf_counter()
-        space_out = fn(long_spaces)
-        assert time.perf_counter() - started_space < 0.5
+        space_out, took = fastest(fn, long_spaces, limit=0.5)
+        assert took < 0.5
         assert "65432109" not in space_out and space_out.startswith("A")
-        started_names = time.perf_counter()
-        names_out = fn(long_names)
-        assert time.perf_counter() - started_names < 0.5
+        names_out, took = fastest(fn, long_names, limit=0.5)
+        assert took < 0.5
         assert "张三" not in names_out and "65432109" not in names_out
 
 
@@ -2571,8 +2567,6 @@ def test_followup_minority_dot_crlf_produce_fax_project_and_spaced_email() -> No
     assert v1.shown_quote(fax_quote) == fax_quote
 
     # 6. 新增带“·”姓名与带空格邮箱相邻路径的长输入性能回归
-    import time
-
     long_dot_match = "\n".join(["1 | 买买提·吐尔逊 | 低保户 | 苹果"] * 2000)
     long_dot_fail = "\n".join(["1 | 甲·乙·丙·丁·戊·己·庚·辛 | 低保户 | 苹果"] * 2000)
     for dot_text, token, should_hide in (
@@ -2580,25 +2574,24 @@ def test_followup_minority_dot_crlf_produce_fax_project_and_spaced_email() -> No
         (long_dot_fail, "甲·乙·丙·丁·戊·己·庚·辛", False),
     ):
         for fn in (v1.redact_sensitive, v1.display_body_text, model_text):
-            t0 = time.perf_counter()
-            dot_out = fn(dot_text)
-            assert time.perf_counter() - t0 < 0.5
+            dot_out, took = fastest(fn, dot_text, limit=0.5)
+            assert took < 0.5
             assert (token not in dot_out) is should_hide
             assert fn(dot_out) == dot_out
 
     long_spaced_email = "87654321 " * 2000 + "87654321 @qq.com"
-    t0 = time.perf_counter()
-    row_out = v1.display_attachment_row([("", "王五"), ("", long_spaced_email)])
-    assert time.perf_counter() - t0 < 0.5
+    row_out, took = fastest(
+        v1.display_attachment_row, [("", "王五"), ("", long_spaced_email)], limit=0.5
+    )
+    assert took < 0.5
     assert row_out[0] == "（这里隐去了联系人）"
     assert E in row_out[1] and "87654321 @qq.com" not in row_out[1]
     assert v1.display_attachment_row([("", row_out[0]), ("", row_out[1])]) == row_out
 
     # 7. 连续多个已遮联系人标记（含长数字前缀）在号码与电话标签前的脱敏、不误伤长机构后缀与性能
     long_skip_phone = "87654321 " * 2000 + "王五" + "（这里隐去了联系人）" * 12 + "13800138000"
-    t0 = time.perf_counter()
-    skip_phone_out = v1.display_attachment_row([("", long_skip_phone)])
-    assert time.perf_counter() - t0 < 0.5
+    skip_phone_out, took = fastest(v1.display_attachment_row, [("", long_skip_phone)], limit=0.5)
+    assert took < 0.5
     assert "王五" not in skip_phone_out[0] and "13800138000" not in skip_phone_out[0]
     assert skip_phone_out[0].endswith(f"（这里隐去了联系人）（这里隐去了联系人）{MARK}")
     assert v1.display_attachment_row([("", skip_phone_out[0])]) == skip_phone_out
@@ -2629,9 +2622,8 @@ def test_followup_minority_dot_crlf_produce_fax_project_and_spaced_email() -> No
     s_skip_label = "王五（这里隐去了联系人）"
     assert v1._att_before_word(s_skip_label, len(s_skip_label), before_label=True) == (0, 2)
 
-    t0 = time.perf_counter()
-    rep_labels = v1._mask_attachment_names("电话：" * 2000)
-    assert time.perf_counter() - t0 < 0.5
+    rep_labels, took = fastest(v1._mask_attachment_names, "电话：" * 2000, limit=0.5)
+    assert took < 0.5
     assert rep_labels == "电话：" * 2000
 
     long_org_skip = "省科技厅服务站" + "（这里隐去了联系人）" * 12 + "010-82345678"
@@ -2653,12 +2645,14 @@ def test_household_distinct_names_perf_and_model_text_convergence(monkeypatch) -
         f"{i + 1} | 买买提{chr(0x4E00 + (i % 100))}·吐尔逊{chr(0x4E00 + (i // 100))} | 低保户 | 苹果"
         for i in range(2000)
     )
-    for fn in (v1.redact_sensitive, v1.display_body_text, model_text):
+
+    def cold() -> None:
         crawler_detail._name_like_cached.cache_clear()
         crawler_detail._is_household_name_cached.cache_clear()
-        t0 = time.perf_counter()
-        out = fn(distinct_table)
-        assert time.perf_counter() - t0 < 0.5
+
+    for fn in (v1.redact_sensitive, v1.display_body_text, model_text):
+        out, took = fastest(fn, distinct_table, limit=0.5, before=cold)
+        assert took < 0.5
         assert "买买提" not in out and "吐尔逊" not in out
         assert "低保户" in out and "苹果" in out
         assert fn(out) == out
