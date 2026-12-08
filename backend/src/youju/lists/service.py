@@ -264,14 +264,15 @@ def _blocked(part: str, text: str) -> str | None:
     return PROTECTED
 
 
-def _pause(paused: set[str] | None, urls: tuple[str, ...], why: str) -> None:
-    """这一轮不再向这些网址的网站下载（见 _fetch）：网址本身和跳转以后的都算。"""
+def _pause(paused: set[str] | None, urls: tuple[str, ...], why: str, what: str = "下载") -> None:
+    """这一轮不再向这些网址的网站下载（见 _fetch）：网址本身和跳转以后的都算。what：日志里写停的
+    是什么（重读时回验证页只停重读）。"""
     if paused is None:
         return
     hosts = {_host(url) for url in urls} - paused
     if hosts:
         paused.update(hosts)
-        log.warning("名单：%s 回了%s，这一轮不再向它下载", "、".join(sorted(hosts)), why)
+        log.warning("名单：%s 回了%s，这一轮不再向它%s", "、".join(sorted(hosts)), why, what)
 
 
 def _save(
@@ -365,9 +366,11 @@ def _parse_source(
     pick: NameColumnPicker | None = None,
     reread: bool = False,
     paused: set[str] | None = None,
+    reread_paused: set[str] | None = None,
 ) -> bool:
     """读一个来源、写解析记录。paused：这一轮停取的网站（见 _fetch），回"访问过于频繁"的网站记进去。
-    要去的网站已停的不写库、返回 False（下一轮照常再读），别的返回 True。"""
+    reread_paused：重读时传，这一轮重读时回过验证页的网站，只停重读（见下）。要去的网站已停的不写库、
+    返回 False（下一轮照常再读），别的返回 True。"""
     if _url_too_long(url):
         return True
     if extension not in SUPPORTED and extension != "html":
@@ -377,7 +380,8 @@ def _parse_source(
     if not _government_url(url):
         _save(session, doc, url, kind, classification, None, "非政府网站", reread=reread)
         return True
-    response = _fetch(fetcher, url, paused)
+    skip = (paused or set()) | reread_paused if reread_paused else paused
+    response = _fetch(fetcher, url, skip)
     if response.status == "site_paused" or (reread and response.status == "deadline"):
         # 网站这一轮停取了；重读时到了这一轮的期限（取页器设了期限时）：不写库，留到下一轮
         return False
@@ -461,10 +465,11 @@ def _parse_source(
         )
         return True
     if blocked == PROTECTED:
-        # 重读时回验证页：可能是嫌太快才要验证，这一轮不再向这个网站重读，没读的留到下一轮。平常读的
-        # 不停：有的网站页面模板里就带这几个字，停了这个网站的别的名单就一直读不到
+        # 重读时回验证页：可能是嫌太快才要验证，这一轮不再向这个网站重读，没读的留到下一轮。只停
+        # 重读（reread_paused），平常读的（放到最后再试的也是）不停：有的网站页面模板里就带这几个
+        # 字，停了这个网站的别的名单就一直读不到
         if reread:
-            _pause(paused, (url, response.final_url or url), "验证页")
+            _pause(reread_paused, (url, response.final_url or url), "验证页", "重读")
         entries, failure, partial_reason = None, PROTECTED, None
     _save(
         session,
@@ -901,7 +906,7 @@ def _reread(
     """按现在的规则重读一次（见 LEGACY_NO_TABLE）：新发的先读，每轮最多 REREAD_LIMIT 份；返回
     (读了几份, 留到下一轮几份)。详情页本身（来源类型 detail、不是直接链到文件的）在这份文件已经有
     企业名时不重读：企业名在附件里，详情页上的表格多半是排版用的。这一轮停取的网站（paused）上的
-    不读、不占名额，留到下一轮。"""
+    不读、不占名额，留到下一轮；这一轮重读时回过验证页的网站（checked，只停重读）也一样。"""
     with_entries = set(
         session.scalars(
             select(ListEntry.document_id)
@@ -922,6 +927,7 @@ def _reread(
     # 只选了发布日期在范围里的文件，日期不会是空的；万一是空的排在最后，不让整轮出错
     wanted.sort(key=lambda item: (item[0].publish_date or date.min, item[0].id), reverse=True)
     done = skipped = 0
+    checked: set[str] = set()
     for index, (doc, info, url, extension, kind) in enumerate(wanted):
         if done == REREAD_LIMIT:
             return done, skipped + len(wanted) - index
@@ -942,6 +948,7 @@ def _reread(
             _ai_picker(ai_client, doc.title, ai_stats),
             reread=True,
             paused=paused,
+            reread_paused=checked,
         ):
             done += 1
         else:

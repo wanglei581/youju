@@ -358,18 +358,25 @@ def _org_name(name: str, code: str | None) -> bool:
     )
 
 
-def _section_row(cells: list[str], name_index: int) -> bool:
-    """第二遍：分节行——当前名称列上写着"参赛企业"这种字，别的格空着、只是分节编号（"一、"）或家数
-    （"共2家"），或者和名称格一样（合并成一格的，Word 里读出来每格都是这几个字）。不是表头：原来的
-    表头（信用代码、地区、序号列）照旧用，"读出过企业"也不变。"""
-    name = cells[name_index] if name_index < len(cells) else ""
-    return all(
-        not cell
-        or cell == name
-        or _SECTION_MARK.fullmatch(cell) is not None
-        or _SECTION_COUNT.fullmatch(cell) is not None
+def _section_row(
+    cells: list[str],
+    indices: tuple[int, int | None, int | None, int | None],
+    following: list[list[object]],
+) -> bool:
+    """第二遍：分节行——整行只有一段字（"参赛企业""一、参赛企业"），别的格空着、只是分节编号（"一、"）
+    或家数（"共2家"），或者和这段字一样（合并成一格的，Word 里读出来每格都是这几个字）。这段字在
+    当前名称列上的就是；不在的（xlsx、PDF 合并的格字只在第一格，网页合并的格只剩一格；名称列上写的
+    是家数），下面几行在当前名称列上还有机构名称（_supported）才是，不然可能是只有一格表头的新表。
+    不是表头：原来的表头（信用代码、地区、序号列）照旧用，"读出过企业"也不变。"""
+    texts = {
+        cell
         for cell in cells
-    )
+        if cell and _SECTION_MARK.fullmatch(cell) is None and _SECTION_COUNT.fullmatch(cell) is None
+    }
+    if len(texts) > 1:
+        return False
+    name = cells[indices[0]] if indices[0] < len(cells) else ""
+    return not texts or name in texts or _supported(following, indices)
 
 
 def _header_word(cell: str) -> bool:
@@ -389,17 +396,37 @@ def _header_word(cell: str) -> bool:
 def _inherit(
     new: tuple[int, int | None, int | None, int | None],
     old: tuple[int, int | None, int | None, int | None],
+    cells: list[str],
 ) -> tuple[int, int | None, int | None, int | None]:
-    """第二遍：两行的表头（第一行有"序号"格、没有名称列，第二行有名称列）：第二行没写的信用代码、
-    地区、序号列用第一行的，不然后面序号是数字的数据行认不出、靠信用代码才算机构的"……经营部"读不出。
-    第一行那一格就是第二行的名称列（"单位及所在地"下面是"承担单位"）的不用，免得把名称记成地区。"""
+    """第二遍：两行的表头（第一行有"序号"格、没有名称列，第二行 cells 有名称列）：第二行没写的信用
+    代码、地区、序号列用第一行的，不然后面序号是数字的数据行认不出、靠信用代码才算机构的"……经营部"
+    读不出。第二行在那一列上写了字的不用：第一行那一格是下面几列合起来的标题（"单位及所在地"下面是
+    "承担单位"，"项目及所在地"下面分"项目名称""承担单位"），免得把名称、项目名记成地区。"""
 
     def pick(k: int) -> int | None:
         if new[k] is not None:
             return new[k]
-        return old[k] if old[k] != new[0] else None
+        column = old[k]
+        if column is None or (column < len(cells) and cells[column]):
+            return None
+        return column
 
     return (new[0], pick(1), pick(2), pick(3))
+
+
+def _restart_columns(
+    current: list[str],
+    name_index: int,
+    stop_columns: tuple[int, int | None, int | None, int | None] | None,
+    right_below: bool,
+) -> tuple[int, int | None, int | None, int | None]:
+    """第二遍：先不读的时候当新表头的行的各列。紧跟在让后面先不读的那行下面的（right_below，两行的
+    表头的第二行）没写的列用那一行的（_inherit）。看下面几行（_supported）和接着读都用这个，两边
+    认的列一样。"""
+    columns = _columns(current, name_index)
+    if right_below and stop_columns is not None:
+        columns = _inherit(columns, stop_columns, current)
+    return columns
 
 
 def _name(cells: list[str], indices: tuple[int, int | None, int | None, int | None]) -> str:
@@ -451,14 +478,11 @@ def _foreign_word(cell: str) -> bool:
 
 def _shifted(cells: list[str], following: list[list[object]]) -> bool:
     """第二遍：网页表头用了跨行的格（rowspan，"序号""承担单位"跨两行，"联系人"下面分"姓名"
-    "电话"）时，第二行只写了没跨行的那几格，读网页表格不展开合并的格，整行往前挪了：下面第一行
-    有字的格数比它多。xlsx、PDF 合并的格读出来是空的，Word 是重复的字，格数都一样。"""
+    "电话"）时，第二行只写了没跨行的那几格，读网页表格不展开合并的格，整行往前挪了：下面几行里
+    有一行有字的格数比它多（只看第一行的话，第一行是合并成一格的"第一批"、或末尾几格空着时认不
+    出）。xlsx、PDF 合并的格读出来是空的，Word 是重复的字，格数都一样。"""
     width = _width(cells)
-    for row in following:
-        other = _width([_cell(value) for value in row])
-        if other:
-            return width < other
-    return False
+    return any(width < _width([_cell(value) for value in row]) for row in following)
 
 
 def _width(cells: list[str]) -> int:
@@ -562,11 +586,11 @@ def _rule_entries(
       名称（_supported）的当新表头，接着读（两行的表头——紧跟在第一行下面的，没写的序号、信用代码、
       地区列用第一行的再看、再读，_inherit；个人名单后面接着的名单）；
     - 正在读的时候：当前表头下的数据行（_data_row）和分节行（_section_row："一、参赛企业"，合并成
-      一格、每格都是"参赛企业"的也是）不当新表头；名称列和当前一样的当新表头（读的还是这一
-      列）；下面几行在它的名称列上有机构名称的当新表头；没有的不当表头——这张表里已经读出企业的
-      照旧往下读（多半是类别一列恰好写着第二遍词的数据行），还没读出的（新表的开头）原来的名称
-      列上有字、或者原来的名称列上是"配合单位""合作企业""项目名称"这种表头字（_header_word）
-      的，分不清或就是另一张表，后面先不读（读错列会把别的名称记成上榜）。
+      一格的也是）不当新表头；名称列和当前一样的当新表头（读的还是这一列）；下面几行在它的名称列
+      上有机构名称的当新表头；没有的不当表头——这张表里已经读出企业的照旧往下读（多半是类别一列
+      恰好写着第二遍词的数据行），还没读出的（新表的开头）原来的名称列上有字、或者原来的名称列上
+      是"配合单位""合作企业""项目名称"这种表头字（_header_word）的，分不清或就是另一张表，后面
+      先不读（读错列会把别的名称记成上榜）。
     还没有表头时，像表头的行（只剩一格的除外）就当表头。机构名称在第二遍不收"国有企业"这类泛称
     （_org_name）。
     starts：几张表连在一起读时（PDF 各页的表）每张表第一行的行号，到了就重新算"读出过企业"：
@@ -631,13 +655,13 @@ def _rule_entries(
                 elif stopped:
                     # 先不读的地方：那张表的数据行不算；下面几行在它的名称列上有机构名称的才当新
                     # 表头。两行的表头按用了第一行的列以后看（靠信用代码才算机构的也认得出）
-                    columns = _columns(current, name_index)
-                    if stop_columns is not None and previous == stop_row:
-                        columns = _inherit(columns, stop_columns)
+                    columns = _restart_columns(
+                        current, name_index, stop_columns, previous == stop_row
+                    )
                     if _numbered(cells, stop_sequence) or not _supported(following, columns):
                         name_index = None
                 elif indices is not None:
-                    if _data_row(cells, indices) or _section_row(cells, indices[0]):
+                    if _data_row(cells, indices) or _section_row(cells, indices, following):
                         name_index = None
                     elif name_index != indices[0] and not _supported(
                         following, _columns(current, name_index)
@@ -652,9 +676,9 @@ def _rule_entries(
                             stop_sequence = indices[3]
                         name_index = None
         if name_index is not None:
-            indices = _columns(current, name_index)
-            if stopped and stop_columns is not None and previous == stop_row:
-                indices = _inherit(indices, stop_columns)
+            indices = _restart_columns(
+                current, name_index, stop_columns, stopped and previous == stop_row
+            )
             headers = current
             header_row = number
             found = stopped = False

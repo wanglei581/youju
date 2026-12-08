@@ -470,6 +470,14 @@ def test_second_pass_two_row_headers_and_lists_after_other_tables(monkeypatch) -
         ["2026", "示例甲科技有限公司"],
     ]
     assert _fields(later) == [("示例甲科技有限公司", None, None, None)]
+    # 第一格空着也一样：隔了几行的表头不用个人名单的序号列，"2026"不当序号
+    later_blank = [
+        ["序号", "姓名", "所在单位"],
+        ["1", "示例人员", "示例丙大学"],
+        ["", "承担单位", "项目"],
+        ["2026", "示例甲科技有限公司", "示例项目"],
+    ]
+    assert _fields(later_blank) == [("示例甲科技有限公司", None, None, None)]
     tables = [
         [["序号", "文件名称", "文号"], ["1", "示例文件", "示例文号1号"]],
         [["依托单位", "平台名称"], ["示例乙研究院", "示例平台"]],
@@ -846,6 +854,21 @@ def test_second_pass_web_header_spanning_two_rows() -> None:
         "示例甲科技有限公司",
         "示例乙科技有限公司",
     ]
+    # 表头下面先是合并成一格的"第一批"、或第一行数据末尾几格空着：看下面几行里有没有更宽的
+    # （agy 审阅 12/08 第十一轮）
+    head = page.split("<tr><td>1</td>")[0]
+    second = (
+        "<tr><td>2</td><td>示例乙科技有限公司</td><td>示例人员</td><td>示例号码</td></tr></table>"
+    )
+    for first in (
+        '<tr><td colspan="4">第一批</td></tr>'
+        "<tr><td>1</td><td>示例甲科技有限公司</td><td>示例人员</td><td>示例号码</td></tr>",
+        "<tr><td>1</td><td>示例甲科技有限公司</td><td></td><td></td></tr>",
+    ):
+        assert [e.name for e in parser.parse_html_tables(head + first + second)] == [
+            "示例甲科技有限公司",
+            "示例乙科技有限公司",
+        ]
     assert _names([["承担单位", "类别"], ["姓名", "职称"], ["示例甲科技有限公司", "企业"]]) == []
     # 数据行末尾的空格子不算格数：紧跟着别的表的表头"姓名|所在单位"照旧停，不把人的单位记成上榜
     rows = [["序号", "承担单位", "类别"], ["姓名", "所在单位"], ["示例人员", "示例丙大学", "", ""]]
@@ -909,6 +932,9 @@ def test_second_pass_header_with_one_cell_at_the_start() -> None:
         ["示例乙科技有限公司", "企业", "示例丙科技有限公司"],
     ]
     assert _names(under_header) == ["示例甲材料有限公司", "示例乙科技有限公司"]
+    # 下面一行原来的名称列上空着、在它这一列上是机构名称的也不当表头，不把"合作单位"一列记成上榜
+    under_blank = [*under_header[:3], ["", "企业", "示例丙科技有限公司"]]
+    assert _names(under_blank) == ["示例甲材料有限公司"]
 
 
 def test_second_pass_stop_keeps_the_sequence_column() -> None:
@@ -951,6 +977,50 @@ def test_second_pass_merged_section_rows() -> None:
     ) == [("示例乙经营部", code, None, None)]
 
 
+def test_second_pass_merged_section_rows_in_other_columns() -> None:
+    """xlsx、PDF 合并成一格的分节行字只在第一格，网页合并的格只剩一格，名称列上写的是家数（"一、
+    参赛企业|共2家"）：下面几行在当前名称列上还有机构名称的也是分节行，照旧按原来的列读，不把第一列
+    的"合作院校"记成上榜（agy 审阅 12/08 第十一轮）。下面当前名称列上没有机构名称的不算分节行，按
+    原来的规则看（只有一格表头的新表）。"""
+    code = "91330ABCDEFGHJKLMD"
+    expected = [("示例乙经营部", code, None, None), ("示例丙经营部", code, None, None)]
+    assert (
+        _fields(
+            [
+                ["合作院校", "承担单位", "统一社会信用代码"],
+                ["参赛企业", "", ""],
+                ["示例乙大学", "示例乙经营部", code],
+                ["示例丙大学", "示例丙经营部", code],
+            ]
+        )
+        == expected
+    )
+    page = (
+        "<table><tr><td>合作院校</td><td>承担单位</td><td>统一社会信用代码</td></tr>"
+        '<tr><td colspan="3">参赛企业</td></tr>'
+        f"<tr><td>示例乙大学</td><td>示例乙经营部</td><td>{code}</td></tr>"
+        f"<tr><td>示例丙大学</td><td>示例丙经营部</td><td>{code}</td></tr></table>"
+    )
+    entries = parser.parse_html_tables(page)
+    assert [(e.name, e.credit_code, e.sequence, e.region) for e in entries] == expected
+    assert _fields(
+        [
+            ["序号", "承担单位", "统一社会信用代码"],
+            ["一、参赛企业", "共2家", ""],
+            ["1", "示例甲科技有限公司", code],
+            ["2", "示例乙科技有限公司", code],
+        ]
+    ) == [("示例甲科技有限公司", code, "1", None), ("示例乙科技有限公司", code, "2", None)]
+    assert _names(
+        [
+            ["序号", "承担单位", "类别"],
+            ["1", "示例甲科技有限公司", "重点"],
+            ["参赛企业", "", ""],
+            ["示例乙科技有限公司", "", ""],
+        ]
+    ) == ["示例甲科技有限公司", "示例乙科技有限公司"]
+
+
 def test_second_pass_section_row_marks_and_counts() -> None:
     """分节行名称格以外可以是编号（"第一批""3."）或家数（"共2家""（3家）"），照旧按原来的列读；
     编号、家数要占满一格（"2026年度示例项目"不是）。名称列换了的新表头（"二、||参赛单位"，下面在
@@ -973,9 +1043,20 @@ def test_second_pass_section_row_marks_and_counts() -> None:
             ("示例甲经营部", code, "1", None),
             ("示例乙经营部", code, "2", None),
         ]
-    assert not parser._section_row(["2026年度示例项目", "参赛企业", ""], 1)
-    assert not parser._section_row(["一等奖", "参赛企业", ""], 1)
-    assert not parser._section_row(["3家以上", "参赛企业", ""], 1)
+    below = [["2", "示例乙经营部", code]]
+    for first in ("2026年度示例项目", "一等奖", "3家以上"):
+        assert not parser._section_row([first, "参赛企业", ""], (1, 2, None, 0), below)
+    # 写在当前名称列上的分节行不看下面几行：下面一时没有机构名称（"待定"）也照旧按原来的列读
+    assert _fields(
+        [
+            ["序号", "承担单位", "统一社会信用代码"],
+            ["一、", "参赛企业", ""],
+            ["1", "待定", ""],
+            ["2", "待定", ""],
+            ["3", "待定", ""],
+            ["4", "示例乙经营部", code],
+        ]
+    ) == [("示例乙经营部", code, "4", None)]
     assert _fields(
         [
             ["序号", "承担单位", "类别"],
@@ -988,8 +1069,9 @@ def test_second_pass_section_row_marks_and_counts() -> None:
 
 def test_second_pass_two_row_header_columns() -> None:
     """两行的表头：第二行没写的信用代码列用第一行的再看下面几行，靠信用代码才算机构的"……经营部"
-    也认得出，整张表照读；第一行那一格就是第二行的名称列（"单位及所在地"）的不用，名称不会记成
-    地区（agy 审阅 12/08 第十轮）。"""
+    也认得出，整张表照读；第二行在那一列上写了字的（"单位及所在地"下面是"承担单位"，"项目及所在地"
+    下面分"项目名称""承担单位"）不用第一行的，名称、项目名不会记成地区（agy 审阅 12/08 第十、
+    十一轮）。"""
     code = "91330ABCDEFGHJKLMD"
     assert _fields(
         [
@@ -1030,6 +1112,14 @@ def test_second_pass_two_row_header_columns() -> None:
             ["2", "", "示例乙科技有限公司"],
         ]
     ) == [("示例甲经营部", code, "1", None), ("示例乙科技有限公司", None, "2", None)]
+    assert _fields(
+        [
+            ["序号", "项目及所在地", ""],
+            ["", "项目名称", "承担单位"],
+            ["1", "示例智慧城市", "示例甲科技有限公司"],
+            ["2", "示例智慧园区", "示例乙科技有限公司"],
+        ]
+    ) == [("示例甲科技有限公司", None, "1", None), ("示例乙科技有限公司", None, "2", None)]
 
 
 def test_second_pass_first_row_columns_only_right_below() -> None:
@@ -1830,6 +1920,31 @@ def test_reread_blocked_by_a_check_page_pauses_the_site(session) -> None:
     fake.responses[second] = _ok(second, _PROJECTS)
     parse_lists(session, fetcher=fake)
     assert fake.calls[2:] == [first, second]
+
+
+def test_reread_check_page_does_not_hold_back_files_tried_last(session) -> None:
+    """重读时回验证页只停这个网站的重读：放到最后再试的是平常读的，照常去（有的网站页面模板里就带
+    这几个字；agy 审阅 12/08 第十一轮）。"""
+    check_url = "https://kjt.example.gov.cn/files/2026-c1.xlsx"
+    waiting = "https://kjt.example.gov.cn/files/2026-c2.xlsx"
+    stuck = "https://kjt.example.gov.cn/files/2026-c3.xlsx"
+    _direct_list(session, check_url, date(2026, 11, 3), "unsupported", LEGACY_PROTECTED)
+    _direct_list(session, waiting, date(2026, 11, 2), "unsupported", LEGACY_PROTECTED)
+    _direct_list(session, stuck, date(2026, 11, 2), "failed", THROTTLED_REASON)
+    check = "<title>安全验证</title>请输入验证码"
+    fake = FakeFetcher(
+        {
+            check_url: FetchResult(check_url, "ok", final_url=check_url, text=check),
+            waiting: _ok(waiting, _PROJECTS),
+            stuck: _ok(stuck, _PROJECTS),
+        }
+    )
+
+    report = parse_lists(session, fetcher=fake)
+    assert fake.calls == [check_url, stuck]
+    assert (report.rereads, report.rereads_pending) == (1, 1)
+    assert (report.attachments_fetched, report.attachments_deferred) == (1, 0)
+    assert session.query(ListParse).filter_by(source_url=stuck).one().status == "ok"
 
 
 def test_paused_site_is_not_reached_through_a_redirect() -> None:
