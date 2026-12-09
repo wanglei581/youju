@@ -116,13 +116,21 @@ _FOREIGN_HEADERS = (
     "职务",
     "专家",
 )
-# 第二遍兜底表头（整行没有 _NAME_HEADERS_MORE / _NAME_HEADERS_MORE_EXACT 时才用，见
-# _second_header_cells）：只在带"序号"格且整行不含 _foreign_word、_PERSON_HEADERS 时生效。
-# 先认实体/单位兜底（整格相等、不去括号），再认名称兜底（整行不能另有单位/机构类表头格）
+# 第二遍兜底表头（整行没有第二遍名称列时才用，见 _fallback_index）：先认整格的"个体工商户"
+# "单位"（不去括号），再认名称兜底（整行不能另有单位/机构类表头格，_has_unit_header）
 _SECOND_FALLBACK_EXACT = ("个体工商户", "单位")
 _SECOND_FALLBACK_NAME_EXACT = ("名称",)
 _SECOND_FALLBACK_NAME_ENDINGS = ("平台名称", "车间名称")
-_UNIT_COLUMN_ENDINGS = ("单位", "企业", "机构", "主体", "公司", "高校", "院校")
+_UNIT_COLUMN_ENDINGS = (
+    "单位", "企业", "机构", "主体", "公司", "高校", "院校", "学校", "医院", "大学", "院所",
+)  # fmt: skip
+# 兜底表头那一行有这些字的不用：个人名单（"获奖人""先进个人""职称/职务"）、作品和节目名单、
+# "单位"是计量单位的指标表等。照字面找（"职称/职务"也算），宁可少读
+_FALLBACK_STOP_WORDS = (
+    "姓名", "性别", "民族", "出生", "年龄", "学历", "职称", "职务", "人选", "人员", "个人", "同志",
+    "人才", "候选人", "获奖人", "获奖者", "申报人", "主持人", "完成人", "作者", "选手", "专家",
+    "作品", "节目", "指标", "数值",
+)  # fmt: skip
 # 第二遍：表头字的结尾（见 _header_word）
 _HEADER_WORD_ENDINGS = ("单位", "企业", "机构", "名称", "高校", "院校")
 # 第二遍：两行表头的第二行在名称列上写的、只说名称的字（"承担单位"跨两列，下面分"名称""地址"；
@@ -380,12 +388,10 @@ def _second_header_cells(headers: list[str]) -> Iterator[int]:
     （数据格里也常有第二遍的词，"……项目建设单位为……"这种长句不算），按"/"分开的某一段去掉末尾的
     标记以后以 _SECOND_ENDINGS 结尾（"申报主体类别"这种类别列不算；以 _SECOND_LIST_ENDINGS 结尾
     的要这一行有两种以上的字），或整格等于 _NAME_HEADERS_MORE_EXACT；不带人员字样（"依托单位
-    联系人"）。整行都没有时，带"序号"格且整行不含 _foreign_word、_PERSON_HEADERS 的行再依次按
-    _SECOND_FALLBACK_EXACT 和名称兜底找。"""
+    联系人"）。"""
     endings = (
         _SECOND_ENDINGS + _SECOND_LIST_ENDINGS if len(set(headers) - {""}) > 1 else _SECOND_ENDINGS
     )
-    found = False
     for i, header in enumerate(headers):
         bare = _HEADER_NOTE.sub("", header)
         if (
@@ -396,40 +402,84 @@ def _second_header_cells(headers: list[str]) -> Iterator[int]:
             )
             and not any(term in header for term in _PERSON_HEADERS)
         ):
-            found = True
             yield i
-    if (
-        found
-        or not _sequence_header(headers)
-        or _foreign_header(headers)
-        or any(term in cell for cell in headers for term in _PERSON_HEADERS)
-    ):
-        return
-    for i, header in enumerate(headers):
-        if _trim_marks(header) in _SECOND_FALLBACK_EXACT:
-            found = True
-            yield i
-    if found or _has_unit_header(headers):
-        return
-    for i, header in enumerate(headers):
-        bare = _HEADER_NOTE.sub("", header)
-        if _trim_marks(header) in _SECOND_FALLBACK_NAME_EXACT or (
-            len(_strip_marks(bare)) <= _SECOND_HEADER_CHARS
-            and any(
-                _strip_marks(part).endswith(_SECOND_FALLBACK_NAME_ENDINGS)
-                for part in bare.split("/")
-            )
-        ):
-            yield i
+
+
+def _fallback_index(headers: list[str], following: list[list[object]]) -> int | None:
+    """第二遍兜底表头（_SECOND_FALLBACK_EXACT、名称兜底）：整行没有第二遍名称列时，带"序号"格、
+    没有别的表的表头字（_foreign_word）和人员字样（_PERSON_HEADERS、_FALLBACK_STOP_WORDS）的行，
+    依次按整格的"个体工商户""单位"、名称兜底找第一格。只在紧跟着的是带序号的数据行（中间的分节行
+    "一、企业工业设计中心"跳过，_section_cells）、这几行带序号的数据行里这一列上有机构名称
+    （_supported，遇到不带序号的行就不往下看）时用：两行的表头（"专家信息"下面分"姓名""职称"，
+    "单位"下面分"主管单位""名称"）、"单位"是计量单位的指标表都不用（agy 审阅 12/09 两轮）。
+    following：同 _supported。"""
+    if not _sequence_header(headers) or any(_fallback_stop(cell) for cell in headers):
+        return None
+    index = next(
+        (i for i, h in enumerate(headers) if _trim_marks(h) in _SECOND_FALLBACK_EXACT), None
+    )
+    if index is None and not _has_unit_header(headers):
+        index = next((i for i, header in enumerate(headers) if _name_fallback(header)), None)
+    if index is None:
+        return None
+    sequence = _sequence_column(headers)
+    block: list[list[object]] = []
+    for row in following:
+        cells = [_cell(value) for value in row]
+        if not any(cells) or (not block and _section_cells(cells)):
+            continue
+        if not _numbered(cells, sequence):
+            break
+        block.append(row)
+    if not block or not _supported(block, _columns(headers, index)):
+        return None
+    return index
+
+
+def _section_cells(cells: list[str]) -> bool:
+    """兜底表头和数据之间的分节行：第一格有字、有字的格都是同一句（合并的格可能每格都给那几个
+    字）、不是人员字样、不是带"序号"的表头。"""
+    filled = [cell for cell in cells if cell]
+    return (
+        bool(cells and cells[0])
+        and len(set(filled)) == 1
+        and not _fallback_stop(filled[0])
+        and not _sequence_header(cells)
+    )
+
+
+def _fallback_stop(cell: str) -> bool:
+    """有这一格的行不用兜底表头：别的表的表头字（_foreign_word）、人员字样（_PERSON_HEADERS、
+    _FALLBACK_STOP_WORDS，照字面找）。"""
+    return _foreign_word(cell) or any(
+        word in cell for word in _PERSON_HEADERS + _FALLBACK_STOP_WORDS
+    )
+
+
+def _name_fallback(header: str) -> bool:
+    """名称兜底：整格是"名称"，或去掉括号里的说明以后不超过 _SECOND_HEADER_CHARS 字、按"/"分开的
+    某一段以"平台名称""车间名称"结尾。"""
+    bare = _HEADER_NOTE.sub("", header)
+    return _trim_marks(header) in _SECOND_FALLBACK_NAME_EXACT or (
+        len(_strip_marks(bare)) <= _SECOND_HEADER_CHARS
+        and any(
+            _strip_marks(part).endswith(_SECOND_FALLBACK_NAME_ENDINGS) for part in bare.split("/")
+        )
+    )
 
 
 def _has_unit_header(headers: list[str]) -> bool:
     """第二遍：这一行有没有单位/机构类表头格（去掉括号说明后不超过 _SECOND_HEADER_CHARS 字、
-    按"/"分开的某一段去掉"名单"后以 _UNIT_COLUMN_ENDINGS 结尾）。"""
+    按"/"分开的某一段去掉末尾的"名单""名称""全称"后以 _UNIT_COLUMN_ENDINGS 结尾："出品单位全称"
+    "依托高校名称""依托学校"都算）。"""
     for cell in headers:
         bare = _HEADER_NOTE.sub("", cell)
         if len(_strip_marks(bare)) <= _SECOND_HEADER_CHARS and any(
-            _strip_marks(part).removesuffix("名单").endswith(_UNIT_COLUMN_ENDINGS)
+            _strip_marks(part)
+            .removesuffix("名单")
+            .removesuffix("名称")
+            .removesuffix("全称")
+            .endswith(_UNIT_COLUMN_ENDINGS)
             for part in bare.split("/")
         ):
             return True
@@ -791,7 +841,8 @@ def _rule_entries(
 ) -> list[ParsedEntry]:
     """second：第二遍（_second_pass），认表头比原来的严，因为数据格里也常有第二遍的词（类别一列
     写"建设单位""参赛企业"，项目名里带"承担单位"）：表头格要短、以第二遍的词结尾
-    （_second_header_index）。有第二遍名称列、又有一格就是"序号"的行是拿得准的表头，直接当新表头。
+    （_second_header_index；没有时整格的"单位""名称"等兜底，要紧跟着带序号的数据行，见
+    _fallback_index）。有第二遍名称列、又有一格就是"序号"的行是拿得准的表头，直接当新表头。
     没有第二遍名称列、带"序号"格的行是别的表的表头（个人名单、推荐汇总表等，第一张表也一样），
     后面先不读（stopped）；带"姓名""所在单位""专家姓名"这类格（_foreign_word）的也是，当前表头下
     的数据行（_data_row，类别一列写着"主管部门"）和紧跟在当前表头下面的两行表头的第二行
@@ -864,6 +915,10 @@ def _rule_entries(
             name_index = _header_index(current, _NAME_HEADERS, _NAME_HEADERS_EXACT)
         else:
             name_index = _second_header_index(current)
+            if name_index is None:
+                name_index = _fallback_index(
+                    current, rows[number + 1 : number + 1 + _SUPPORT_ROWS * 4]
+                )
             same = name_index is not None and headers is not None and _same_header(current, headers)
             if same and not stopped:
                 # 和当前表头一模一样（分页、分批的表重复的表头）：照旧按当前的各列读——换过的名称列
