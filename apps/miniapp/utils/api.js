@@ -82,9 +82,14 @@ function ensureSession() {
 }
 
 // HTTPS 模式的一次请求：带上登录凭证；服务器回 401（凭证过期、换过密钥）就清掉、重新登录、再发一次（只重发一次）。
-// 登录失败也照样发（不要身份的接口照常能用，要身份的会回 401，页面按原来的说法提示）
+// 登录失败也照样发（不要身份的接口照常能用，要身份的会回 401，页面按原来的说法提示）。
+// 返回 { abort }：调用方已经按超时报错时调它。还没发出的就不再发（登录慢、回 401 后重新登录再发的那次都算），
+// 已经发出的不再等。不然用户看到"网络不太好"以为没提交，后台却把写操作补发出去，再点一次就提交了两次
 function httpsRequest(options) {
+  let stopped = false;
+  let task = null;
   const send = (retried) => ensureSession().then((saved) => saved, () => null).then((saved) => {
+    if (stopped) return;
     const header = Object.assign({}, options.header, saved ? { Authorization: `Bearer ${saved.token}` } : {});
     const request = {
       url: config.apiBaseUrl + options.url,
@@ -93,16 +98,27 @@ function httpsRequest(options) {
       data: options.data,
       timeout: options.timeout,
       success: (res) => {
-        if (res && res.statusCode === 401 && !retried) { forgetSession(saved && saved.token); send(true); return; }
+        if (res && res.statusCode === 401 && !retried) {
+          // 没带凭证（登录没成功）发出去回的 401，不清本地存的：那可能是别的请求刚登录好存下的新凭证
+          if (saved && saved.token) forgetSession(saved.token);
+          if (!stopped) send(true);
+          return;
+        }
         options.success(res);
       },
       fail: options.fail,
     };
     if (options.dataType) request.dataType = options.dataType;
     if (options.responseType) request.responseType = options.responseType;
-    wx.request(request);
+    task = wx.request(request);
   });
   send(false);
+  return {
+    abort() {
+      stopped = true;
+      if (task && typeof task.abort === 'function') task.abort();
+    },
+  };
 }
 
 // 参数里有半个字（单独的代理字符，比如截断的表情）时 encodeURIComponent 会直接报错、请求发不出去：先去掉，去掉后空了就不带
@@ -378,8 +394,10 @@ function requestOnce(url, method, data, header, service, timeout = TIMEOUT) {
     let settled = false;
     const finish = (fn, value) => { if (!settled) { settled = true; clearTimeout(timer); fn(value); } };
     const fail = (err) => { if (!settled) { state.failed(); finish(reject, err); } };
+    // HTTPS 模式：超时报错后让这次请求停下（见 httpsRequest）
+    let call = null;
     // 15 秒（走 admin 的只读请求 30 秒，8 秒没回会同时问接口服务）没有返回就算超时
-    const timer = setTimeout(() => fail(timeoutError()), timeout);
+    const timer = setTimeout(() => { fail(timeoutError()); if (call) call.abort(); }, timeout);
     const ok = (code) => code === 200 || code === 201 || code === 202 || code === 204;
     const done = (res) => {
       if (settled) return; // 忽略超时后的旧回调，不能改写新的暖态或同意记录
@@ -392,7 +410,7 @@ function requestOnce(url, method, data, header, service, timeout = TIMEOUT) {
       finish(reject, err);
     };
     if (HTTPS) {
-      httpsRequest({ url, method, header, data, timeout, success: done, fail: (res) => fail(callFailure(res)) });
+      call = httpsRequest({ url, method, header, data, timeout, success: done, fail: (res) => fail(callFailure(res)) });
     } else if (CLOUD) {
       wx.cloud.callContainer({
         config: { env: config.cloudEnv },
@@ -652,7 +670,8 @@ function exportOnce(body) {
     const fail = () => {
       if (!settled) { state.failed(); finish(reject, new Error('网络不太好，请稍后再试')); }
     };
-    const timer = setTimeout(fail, 30000);
+    let call = null;
+    const timer = setTimeout(() => { fail(); if (call) call.abort(); }, 30000);
     const done = (res) => {
       if (settled) return; // 忽略超时后的旧回调，不能改写新的暖态或同意记录
       state.answered(res.statusCode);
@@ -660,7 +679,7 @@ function exportOnce(body) {
       else finish(reject, Object.assign(new Error(res.statusCode === 409 ? '内容已更新，请重新查看结果后保存' : EXPORT_ERRORS[res.statusCode] || `导出失败（${res.statusCode}）`), { status: res.statusCode }));
     };
     if (HTTPS) {
-      httpsRequest({
+      call = httpsRequest({
         url: '/api/v1/exports', method: 'POST', header: { 'content-type': 'application/json' }, data: body,
         dataType: 'other', responseType: 'arraybuffer', timeout: 30000, success: done, fail,
       });
@@ -711,7 +730,8 @@ function binaryPartOnce(path, advisor, timeout = TIMEOUT) {
     let settled = false;
     const finish = (fn, value) => { if (!settled) { settled = true; clearTimeout(timer); fn(value); } };
     const failWith = (err) => { if (!settled) { state.failed(); finish(reject, err); } };
-    const timer = setTimeout(() => failWith(timeoutError()), timeout);
+    let call = null;
+    const timer = setTimeout(() => { failWith(timeoutError()); if (call) call.abort(); }, timeout);
     const done = (res) => {
       if (settled) return; // 忽略超时后的旧回调，不能改写新的暖态或同意记录
       state.answered(res.statusCode);
@@ -724,7 +744,7 @@ function binaryPartOnce(path, advisor, timeout = TIMEOUT) {
     };
     const fail = (res) => failWith(callFailure(res));
     if (HTTPS) {
-      httpsRequest({ url: path, method: 'GET', header: {}, dataType: 'other', responseType: 'arraybuffer', timeout, success: done, fail });
+      call = httpsRequest({ url: path, method: 'GET', header: {}, dataType: 'other', responseType: 'arraybuffer', timeout, success: done, fail });
     } else if (CLOUD) {
       wx.cloud.callContainer({
         config: { env: config.cloudEnv },

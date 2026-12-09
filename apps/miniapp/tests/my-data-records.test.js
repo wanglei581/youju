@@ -56,6 +56,8 @@ function myData({ tasks = [], pages = APP_PAGES, extra = {}, remove, withdrawn =
     '../../utils/advisor.js': advisor, '../../utils/pages.js': pagesOf(pages), '../../utils/exports.js': { removeAdvisorTask: (id) => { calls.removedExport = id; } }, '../../utils/exporter.js': { remove: () => true },
   }, { wx: { setClipboardData: ({ data, success }) => { labels.push(data.startsWith('【AI 生成】')); copied.push(JSON.parse(data.replace(/^【AI 生成】[^\n]*\n/, ''))); if (success) success(); }, showToast: (o) => toasts.push(o.title),
     showModal: (m) => { modal = m; m.success({ confirm: true }); }, navigateTo() { assert.fail('我的数据里删记录不跳到别的页面'); } } });
+  // 页面在前台（真实页面里 onShow 先跑过）：删除结果回来时照常提示、刷新
+  page.visible = true;
   return { page, raw, calls, copied, labels, toasts, modal: () => modal, view: () => render('pages/my-data/index.wxml', page.data) };
 }
 const recordsCard = (root) => findAll(root, hasClass('card')).find((card) => /(工具(和 AI )?|^AI )记录/.test(textOf(findAll(card, hasClass('section-title'))[0] || { text: '' }).trim()));

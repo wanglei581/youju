@@ -78,17 +78,21 @@ function withAiLabel(text, ai) { return ai ? `${AI_LABEL}${text}` : text; }
 Page({
   data: { loading: true, error: '', aiRetention: '', user: null, follows: [], subs: [], feedback: [], tasks: [], tasksTitle: '', fileNote: '', extras: '', toolsShown: false, boostShown: false, usageShown: false, totals: {}, retention: null, exportedAt: '', loginOpen: loginOpen(), remindOpen: remindAny() },
 
+  // visible：改名、删除的结果回来时页面还在才提示、刷新（已经离开就不在别的页面上弹提示）
   onShow() {
+    this.visible = true;
     if (!this.data.loginOpen) return;
     if (api.watchStartup) api.watchStartup(this);
     this.load();
   },
 
   onHide() {
+    this.visible = false;
     if (api.stopStartup) api.stopStartup(this);
   },
 
   onUnload() {
+    this.visible = false;
     if (api.stopStartup) api.stopStartup(this);
   },
 
@@ -193,8 +197,8 @@ Page({
         const next = Array.from((res.content || '').trim()).slice(0, 40).join('');
         if (!next || next === name) return;
         api.renameFollow(id, next)
-          .then(() => { wx.showToast({ title: '已改名', icon: 'none' }); this.load(); })
-          .catch((err) => wx.showToast({ title: err.message || '没改成，请稍后再试', icon: 'none' }));
+          .then(() => { if (!this.visible) return; wx.showToast({ title: '已改名', icon: 'none' }); this.load(); })
+          .catch((err) => { if (this.visible) wx.showToast({ title: err.message || '没改成，请稍后再试', icon: 'none' }); });
       },
     });
   },
@@ -221,12 +225,14 @@ Page({
       success: (res) => {
         if (!res.confirm) return;
         const forget = () => { if (kind === 'task') require('../../utils/exports.js').removeAdvisorTask(id, require('../../utils/exporter.js').remove); };
+        // 本机记录照样清（forget），提示和刷新只在页面还在时做
+        const deleted = () => { forget(); if (!this.visible) return; wx.showToast({ title: '已删除', icon: 'none' }); this.load(); };
         call(id)
-          .then(() => { forget(); wx.showToast({ title: '已删除', icon: 'none' }); this.load(); })
+          .then(deleted)
           .catch((err) => {
             // 已经没有这条了（别处删过）：本机记录也清掉，当作删好了
-            if (err && err.status === 404) { forget(); wx.showToast({ title: '已删除', icon: 'none' }); this.load(); return; }
-            wx.showToast({ title: err.message || '没删成，请稍后再试', icon: 'none' });
+            if (err && err.status === 404) { deleted(); return; }
+            if (this.visible) wx.showToast({ title: err.message || '没删成，请稍后再试', icon: 'none' });
           });
       },
     });
