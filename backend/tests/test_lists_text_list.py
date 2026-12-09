@@ -112,6 +112,16 @@ def test_body_lines_read_one_column_tables_as_text() -> None:
     assert "2．示例丁有限公司" in lines
 
 
+def test_text_list_reads_xhtml_with_encoding_declaration() -> None:
+    """带 XML 编码声明的 XHTML：先去掉声明再读（lxml 不收带声明的字符串）。"""
+    page = '<?xml version="1.0" encoding="utf-8"?>' + TEXT_PAGE
+    assert [entry.name for entry in parse_text_list(page, PAGE_URL)] == [
+        "示例甲科技有限公司",
+        "示例乙材料有限公司",
+        "示例丙研究院",
+    ]
+
+
 def test_body_lines_mark_tables_with_long_cells() -> None:
     """格里写着长段事迹的个人名单也是数据表格。"""
     story = "示例事迹" * 60
@@ -397,6 +407,82 @@ _READ = [
         [("示例乙有限公司", "1", None), ("示例丙有限公司", "2", None)],
         id="日期行以后个人那一段结束",
     ),
+    pytest.param(
+        [
+            "附件",
+            "拟认定名单",
+            "1. 示例甲有限公司",
+            "（三）联系方式",
+            "1. 示例市人才服务中心",
+            "2. 示例市科技评估中心",
+        ],
+        [("示例甲有限公司", "1", None)],
+        id="联系方式这一节下面带序号的单位不读",
+    ),
+    pytest.param(
+        [
+            "附件",
+            "拟认定名单",
+            "1. 示例甲有限公司",
+            "二、受理单位",
+            "1. 示例市人才服务中心",
+            "2. 示例市科技评估中心",
+        ],
+        [("示例甲有限公司", "1", None)],
+        id="受理单位这一节下面带序号的单位不读",
+    ),
+    pytest.param(
+        [
+            "经评审，现将拟认定企业名单特此公示如下：",
+            "1. 示例甲科技有限公司",
+            "2. 示例乙材料有限公司",
+        ],
+        [("示例甲科技有限公司", "1", None), ("示例乙材料有限公司", "2", None)],
+        id="导语写着特此公示如下照读",
+    ),
+    pytest.param(
+        [
+            "经评审，拟认定以下企业，公示期5个工作日：",
+            "1. 示例甲科技有限公司",
+            "2. 示例乙材料有限公司",
+        ],
+        [("示例甲科技有限公司", "1", None), ("示例乙材料有限公司", "2", None)],
+        id="导语末尾写着公示期照读",
+    ),
+    pytest.param(
+        [
+            "发布单位：",
+            "示例省科学技术厅",
+            "根据有关规定，现公示如下。",
+            "1. 示例甲科技有限公司",
+            "2. 示例乙材料有限公司",
+        ],
+        [("示例甲科技有限公司", "1", None), ("示例乙材料有限公司", "2", None)],
+        id="页面顶上的 发布单位：不挡后面的名单",
+    ),
+    pytest.param(
+        ["作者：办公室", "拟认定名单", "1. 示例甲有限公司", "2. 示例乙有限公司"],
+        [("示例甲有限公司", "1", None), ("示例乙有限公司", "2", None)],
+        id="页面顶上的 作者：不当个人名单",
+    ),
+    pytest.param(
+        [
+            "附件",
+            "先进个人和先进集体名单",
+            "一、先进个人：",
+            "1. 张某某",
+            "二、先进集体：",
+            "1. 示例甲有限公司",
+            "2. 示例乙有限公司",
+        ],
+        [("示例甲有限公司", "1", None), ("示例乙有限公司", "2", None)],
+        id="带冒号的 二、先进集体：切回读单位",
+    ),
+    pytest.param(
+        ["附件", "示例省教师发展中心名单", "1. 示例甲学院", "2. 示例乙学院"],
+        [("示例甲学院", "1", None), ("示例乙学院", "2", None)],
+        id="教师发展中心名单是单位",
+    ),
 ]
 
 _NOT_READ = [
@@ -615,8 +701,49 @@ _NOT_READ = [
         id="异议反映途径下面的受理部门",
     ),
     pytest.param(
-        ["一、异议反映途径", "1. 反映方式", "示例市科技评估中心"],
+        ["一、工作安排", "1. 时间节点", "示例市科技评估中心"],
         id="中文序号的分组下面带序号的不是单位",
+    ),
+    pytest.param(
+        ["附件：2026年示例省高层次人才拟认定名单", "示例市：", "1. 示例甲大学", "2. 示例乙医院"],
+        id="附件索引写着人才名单",
+    ),
+    pytest.param(
+        ["附件", "2026年示例省教学名师公示名单", "1. 示例甲学校", "2. 示例乙学校"],
+        id="名师公示名单",
+    ),
+    pytest.param(
+        ["附件", "2026年示例省教学名师名单（排名不分先后）", "1. 示例甲学校", "2. 示例乙学校"],
+        id="名师名单后面带括号",
+    ),
+    pytest.param(
+        ["附件", "2026年示例省科技专家拟入库名单", "1. 示例甲学校", "2. 示例乙学校"],
+        id="专家拟入库名单",
+    ),
+    pytest.param(
+        [
+            "附件",
+            "2026年事业单位拟聘用名单",
+            "序号",
+            "单位",
+            "岗位",
+            "准考证号",
+            "总成绩",
+            "1",
+            "示例市第一医院",
+            "临床医师",
+            "A001",
+            "88.5",
+        ],
+        id="拟聘用名单",
+    ),
+    pytest.param(
+        ["附件", "2026年优秀教师拟表彰名单", "1. 示例甲学校", "2. 示例乙学校"],
+        id="教师拟表彰名单",
+    ),
+    pytest.param(
+        ["先进个人名单", "一、省直单位", "1. 张三", "示例甲医院", "2. 李四", "示例乙大学"],
+        id="个人名单按省直单位分组，人名下一行的单位",
     ),
 ]
 
@@ -916,3 +1043,21 @@ def test_legacy_no_table_reread_with_nothing_found_is_not_repeated(session) -> N
     report = parse_lists(session, fetcher=fake)
     assert fake.calls == []
     assert report.rereads == 0
+
+
+def test_old_no_table_reread_parse_error_is_not_repeated(session, monkeypatch) -> None:
+    """重读时读文字名单出错：原来的状态照旧、原因后面记上"重读失败：解析失败"，下一轮不再重读。"""
+    document = _notice(session, record=("empty", NO_TABLE))
+
+    def broken(*_args):
+        raise RuntimeError("坏了")
+
+    monkeypatch.setattr(list_service, "parse_text_list", broken)
+    fake = FakeFetcher({PAGE_URL: _ok(TEXT_PAGE)})
+    parse_lists(session, fetcher=fake)
+    record = _detail_record(session, document)
+    assert record.status == "empty"
+    assert record.failure_reason == f"{NO_TABLE}；重读失败：解析失败：RuntimeError"
+    fake.calls.clear()
+    parse_lists(session, fetcher=fake)
+    assert fake.calls == []
