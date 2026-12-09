@@ -1,5 +1,6 @@
 // HTTPS 模式（2.0 自建服务器）：一次请求已经按超时报错后就停下。还没发出的不再发（登录慢、回 401 后重新登录
 // 再发的那次都算），已经发出的叫停，免得用户看到"网络不太好"以为没提交、后台却把写操作补发出去，再点就交了两次。
+// 切到后台时定时器会停：回到前台时登录先回来、超时的定时器后到，也按钟点不发；发出的那次只等到期限为止。
 // 登录没成功时（没带凭证）回的 401 不清本地存的凭证（可能是别的请求刚登录好存下的）。
 // 我的数据：改名、删除的结果回来时已经离开页面，就不在别的页面上弹提示、不刷新（本机记录照样清）。
 // 依赖都用替身，不读 legal.js 或本机配置；定时器用假时钟，不真等。
@@ -59,8 +60,10 @@ const FOLLOWS = '/api/v1/me/follows';
 
 // 连自建服务器的 api.js。respond(req) 决定每个 wx.request 怎么回：{ after, code, data } 回状态码，
 // { after, fail: true } 调用失败，null 一直不回。wx.login 等 loginDelay 毫秒后给 code。
-// 叫停（abort）只做记录、不拦后面的回调：用来确认就算回调还是来了，也不会再重新登录、重发
-function httpsApi({ respond, stored = null, loginDelay = 0, at = [] } = {}) {
+// 叫停（abort）只做记录、不拦后面的回调：用来确认就算回调还是来了，也不会再重新登录、重发；
+// abortFails 时像微信一样叫停后马上回 fail（request:fail abort）。
+// lag(ms)：api.js 自己的定时器晚多少毫秒才到（模拟切到后台时定时器停了），登录、请求的回调照常按时到
+function httpsApi({ respond, stored = null, loginDelay = 0, at = [], abortFails = false, lag = () => 0 } = {}) {
   const clock = fakeClock();
   const sent = [];
   const logins = [];
@@ -71,7 +74,7 @@ function httpsApi({ respond, stored = null, loginDelay = 0, at = [] } = {}) {
       clock.setTimeout(() => o.success({ code: `c${logins.length}` }), loginDelay);
     },
     request(o) {
-      const req = { at: clock.now, url: o.url.replace('https://api.example.com', ''), method: o.method, auth: (o.header && o.header.Authorization) || '', aborted: null };
+      const req = { at: clock.now, url: o.url.replace('https://api.example.com', ''), method: o.method, auth: (o.header && o.header.Authorization) || '', timeout: o.timeout, aborted: null };
       sent.push(req);
       const step = respond(req);
       if (step) {
@@ -79,7 +82,13 @@ function httpsApi({ respond, stored = null, loginDelay = 0, at = [] } = {}) {
           ? o.fail({ errMsg: 'request:fail' })
           : o.success({ statusCode: step.code, data: step.data || (step.code === 200 ? { ok: 1 } : {}) })), step.after);
       }
-      return { abort() { if (req.aborted === null) req.aborted = clock.now; } };
+      return {
+        abort() {
+          if (req.aborted !== null) return;
+          req.aborted = clock.now;
+          if (abortFails) clock.setTimeout(() => o.fail({ errMsg: 'request:fail abort' }), 0);
+        },
+      };
     },
     getStorageSync: (key) => storage.get(key), setStorageSync: (key, value) => storage.set(key, value), removeStorageSync: (key) => storage.delete(key),
     showLoading() {}, hideLoading() {},
@@ -89,7 +98,7 @@ function httpsApi({ respond, stored = null, loginDelay = 0, at = [] } = {}) {
   const api = load('utils/api.js', {
     './config.js': { apiBaseUrl: 'https://api.example.com', cloudEnv: '', cloudService: 'api', devBaseUrl: '', templates: {} },
     '../mock/data.js': {}, './mockSearch.js': { mockSearch() {} }, './format.js': format,
-  }, { Date: clock.Date, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, wx });
+  }, { Date: clock.Date, setTimeout: (fn, ms) => clock.setTimeout(fn, ms + lag(ms)), clearTimeout: clock.clearTimeout, wx });
   return { api, clock, sent, logins, storage, to: (url) => sent.filter((r) => r.url === url) };
 }
 
@@ -111,6 +120,11 @@ test('写操作（HTTPS）：登录慢、15 秒到了已经报"网络不太好"�
   assert.equal(h.to(FOLLOWS).length, 0, '超时以后不该再发出这次提交');
   // 登录本身照常完成、存下凭证，下一次直接用
   assert.equal(h.storage.get(SESSION).token, 't1');
+  // 登录 6 秒就好了：照常发出，只等剩下的 9 秒
+  const quick = httpsApi({ loginDelay: 1000, respond: (r2) => (r2.url === LOGIN ? { ...loggedIn('t2'), after: 5000 } : { after: 100, code: 200 }) });
+  const done = await outcome(quick, (api) => api.createFollow('关注名称', {}));
+  assert.deepEqual(done.value, { ok: 1 });
+  assert.deepEqual(quick.to(FOLLOWS).map((x) => [x.at, x.timeout, x.auth]), [[6000, 9000, 'Bearer t2']]);
 });
 
 test('写操作（HTTPS）：凭证过期回 401、重新登录跨过 15 秒：不再重发；超时以后才到的 401 也不再重新登录', async () => {
@@ -132,6 +146,14 @@ test('写操作（HTTPS）：凭证过期回 401、重新登录跨过 15 秒：�
   assert.equal(h.to(FOLLOWS)[0].aborted, 15000);
   assert.equal(h.logins.length, 0);
   assert.equal(h.to(LOGIN).length, 0);
+  // 5 秒回 401、重新登录 2 秒：7 秒带新凭证重发，只等剩下的 8 秒
+  h = httpsApi({
+    stored: { token: 'old', expiresAt: 3600e3 }, loginDelay: 1000,
+    respond: (r2) => (r2.url === LOGIN ? { ...loggedIn('new'), after: 1000 } : (r2.auth === 'Bearer old' ? { after: 5000, code: 401 } : { after: 100, code: 200 })),
+  });
+  r = await outcome(h, (api) => api.createFollow('关注名称', {}));
+  assert.deepEqual(r.value, { ok: 1 });
+  assert.deepEqual(h.to(FOLLOWS).map((x) => [x.at, x.timeout, x.auth]), [[0, 15000, 'Bearer old'], [7000, 8000, 'Bearer new']]);
 });
 
 test('超时报错时叫停还在等的请求：读数据每次都叫停，附件分段、导出也一样', async () => {
@@ -140,6 +162,12 @@ test('超时报错时叫停还在等的请求：读数据每次都叫停，附�
   let r = await outcome(h, (api) => api.request('/api/v1/calendar'));
   assert.equal(r.error && r.error.timeout, true);
   assert.deepEqual(h.sent.map((x) => [x.at, x.aborted]), [[0, 15000], [16500, 30000]]);
+  // 微信叫停后马上回 fail（request:fail abort）：已经按超时报过，不重复处理，照常 1.5 秒后再发一次
+  h = httpsApi({ stored, respond: () => null, abortFails: true });
+  r = await outcome(h, (api) => api.request('/api/v1/calendar'));
+  assert.equal(r.error && r.error.timeout, true);
+  assert.equal(r.at, 30000);
+  assert.deepEqual(h.sent.map((x) => [x.at, x.timeout, x.aborted]), [[0, 15000, 15000], [16500, 13500, 30000]]);
   h = httpsApi({ stored, respond: () => null });
   r = await outcome(h, (api) => api.attachmentPart(5, 'v1', 0));
   assert.equal(r.error && r.error.timeout, true);
@@ -169,6 +197,24 @@ test('登录没成功、没带凭证发出去回 401：不清掉别的请求刚�
   assert.equal(h.storage.get(SESSION).token, 'fresh', '别的请求存下的新凭证不该被清掉');
   assert.deepEqual(h.to(FOLLOWS).map((x) => x.auth), ['', 'Bearer fresh']);
   assert.equal(h.to(LOGIN).length, 1, '有新凭证就不用再登录');
+});
+
+test('切到后台时超时的定时器停了，回到前台登录先回来：已过期限就不发出这次提交，随后照常报超时', async () => {
+  // 15 秒的超时定时器在后台停了 3 秒、18 秒才到；登录 16 秒回来：这时已过 15 秒的期限，不发
+  let h = httpsApi({ loginDelay: 1000, lag: (ms) => (ms === 15000 ? 3000 : 0), respond: (r) => (r.url === LOGIN ? { ...loggedIn('t1'), after: 15000 } : { after: 100, code: 200 }) });
+  let r = await outcome(h, (api) => api.createFollow('关注名称', {}));
+  assert.equal(r.error && r.error.timeout, true);
+  assert.equal(r.at, 18000);
+  assert.equal(h.to(FOLLOWS).length, 0, '过了期限不该再发出这次提交');
+  // 回 401 后重新登录、登录好时已过期限：也不重发
+  h = httpsApi({
+    stored: { token: 'old', expiresAt: 3600e3 }, loginDelay: 1000, lag: (ms) => (ms === 15000 ? 3000 : 0),
+    respond: (r2) => (r2.url === LOGIN ? { ...loggedIn('new'), after: 2000 } : { after: 13000, code: 401 }),
+  });
+  r = await outcome(h, (api) => api.createFollow('关注名称', {}));
+  assert.equal(r.error && r.error.timeout, true);
+  assert.equal(r.at, 18000);
+  assert.deepEqual(h.to(FOLLOWS).map((x) => x.auth), ['Bearer old'], '16 秒登录好时已过期限，不重发');
 });
 
 // 我的数据页：结果回来前用户离开了页面
