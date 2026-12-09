@@ -244,12 +244,14 @@ def _personal_intro(line: str) -> bool:
 
 def _personal_title(line: str) -> bool:
     """个人标题、个人这类列（_PERSONAL_RE，不是单位和个人合在一起的标题）或点名个人名单的导语，整行
-    没点名单位的名单。去掉括号里的字以后有好几句的（导语），_PERSONAL_RE 只看最后一句：前面几句里
-    顺带提到的"经企业申报、工作人员审核"不算，"现将面试名单公示如下："照样算（agy 审阅 12/09）。"""
+    没点名单位的名单。不带序号、去掉括号里的字以后有好几句的（导语），_PERSONAL_RE 只看最后一句：
+    前面几句里顺带提到的"经企业申报、工作人员审核"不算，"现将面试名单公示如下："照样算；带序号的
+    小节（"二、先进个人，共10名"）照旧整行看（agy 审阅 12/09）。"""
     if _ORG_LIST_RE.search(line):
         return False
     parts = [part for part in _CLAUSE_RE.split(_PAREN_PART_RE.sub("", line)) if part.strip()]
-    text = parts[-1] if len(parts) > 1 else line
+    numbered = _ARABIC_RE.match(line) or _CN_RE.match(line)
+    text = parts[-1] if len(parts) > 1 and not numbered else line
     return bool(_PERSONAL_RE.search(text) and not _MIXED_RE.search(text)) or _personal_intro(line)
 
 
