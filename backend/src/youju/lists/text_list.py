@@ -22,8 +22,8 @@ _TABLE_MARK = "〓"
 _MAX_TABLE_CELL = 200
 # 字里每个有字的行的开头（格里换了行的字抽正文时会各成一行，每行都要标上）
 _MARK_LINES = re.compile(r"(?m)^(?=[^\S\n]*\S)")
-# XHTML 开头的 XML 声明：带编码声明的字符串 lxml 不收（ValueError），先去掉
-_XML_DECL_RE = re.compile(r"^﻿?\s*<\?xml[^>]*\?>")
+# XHTML 开头的 XML 声明：开头就是带编码声明的字符串 lxml 不收（ValueError），先去掉
+_XML_DECL_RE = re.compile(r"^\s*<\?xml[^>]*\?>")
 
 
 def parse_text_list(page: str, url: str) -> list[ParsedEntry]:
@@ -102,34 +102,37 @@ _ATTACH_RE = re.compile(r"^附件\s*[\d一二三四五六七八九十]*\s*(?:[�
 # 挡掉。_BLOCK_WORDS 是联系、受理、抄送、页尾这些块的块头词，块头下面几行是这些单位
 _BLOCK_WORDS = (
     r"抄送|主送|联系(?:方式|人|电话|地址|邮箱|单位|部门)|受理(?:单位|部门|机构)|"
-    r"异议(?:受理|反映|处理|申诉)|监督(?:电话|单位|部门)|举报(?:电话|单位|部门)|投诉|"
+    r"异议(?:受理|反映|处理|申诉)|监督(?:举报|电话|单位|部门)|举报(?:投诉|电话|单位|部门)|投诉|"
     r"咨询(?:电话|单位|部门)|网站导航|友情链接|主办单位|承办单位|协办单位|技术支持"
 )
-# 页面顶上的发布信息（"发布单位：""信息来源：""作者："）和公示期这类：只结束名单区、不当块头（页顶的
-# "发布单位："下面接着就是正文，agy 审阅 12/09）
+# 页面顶上的发布信息（"发布单位：""发布时间：""信息来源：""作者："）和公示期这类：只结束名单区、
+# 不当块头（页顶的"发布单位："下面接着就是正文，agy 审阅 12/09）
 _OTHER_CLOSE_WORDS = (
-    r"公示期|公示时间|如有异议|特此(?:公示|公告|通知)|邮编|电子邮箱|发布(?:单位|机构)|发文机关|"
+    r"公示期|公示时间|如有异议|特此(?:公示|公告|通知)|邮编|电子邮箱|发布(?:单位|机构|时间|日期)|"
+    r"发文机关|"
     r"(?:信息|文章)?来源|作者[：:]"
 )
 _CLOSE_RE = re.compile(rf"[。！？]|^[(（]?(?:{_BLOCK_WORDS}|{_OTHER_CLOSE_WORDS})")
-# 块头（closed：到新的附件、名单标题以前都不读，agy 审阅 12/09）：冒号结尾、块头词就在冒号前面几个
-# 字（"受理单位：""请向以下受理单位反映：""一、联系单位："），块头词和冒号之间有逗号、括号、冒号的
-# 不算（"经联系单位推荐，拟认定以下企业："）；或者去掉序号以后整行就是块头（"（三）联系方式"
-# "二、受理单位""一、异议反映途径"，_BLOCK_HEAD_RE）
+# 块头（closed：到新的附件、名单标题或日期行以前都不读，agy 审阅 12/09）：冒号结尾、块头词就在冒号
+# 前面几个字（"受理单位：""请向以下受理单位反映：""一、联系单位："），块头词和冒号之间有逗号、括号、
+# 冒号的不算（"经联系单位推荐，拟认定以下企业："）；或者去掉序号以后以块头词开头的短行（"（三）联系
+# 方式""二、异议受理单位及联系方式""受理单位（部门）："，_BLOCK_HEAD_RE）
 _CLOSE_HEAD_RE = re.compile(rf"(?:{_BLOCK_WORDS})[^，,。；;：:()（）]{{0,10}}[：:]$")
-_BLOCK_HEAD_RE = re.compile(rf"^[(（]?(?:{_BLOCK_WORDS})[^，,。；;：:()（）]{{0,6}}$")
+_BLOCK_HEAD_RE = re.compile(rf"^[(（]?(?:{_BLOCK_WORDS})[^，,。；;：:]{{0,10}}[：:]?$")
 # 个人/人才标题与姓名、获奖人、准考证号这类列：进入个人区抑制提取，防把人员所在单位当机构名单。
 # 这一行本身是单位名（"示例人员培训中心"）、或"先进集体和个人"这种合在一起的标题（_MIXED_RE）
-# 不算。名师、教师这类称号只在标题末尾才算，后面可以跟"公示名单""名单（排名不分先后）""名单的
-# 公示"（"名师工作室名单""工匠培育基地名单""教师发展中心名单"是单位）
+# 不算。名师、教师、工作者这类称号只在标题末尾才算，后面可以跟"公示名单""名单（排名不分先后）"
+# "名单公示如下：""名单的公示"（"名师工作室名单""工匠培育基地名单""教师发展中心名单""科技工作者之家
+# 名单"是单位）。"作者"后面跟着冒号和字的是页面顶上的发布信息（"作者：办公室"），不算
 _PERSONAL_RE = re.compile(
-    r"个人|人员|人选|候选人|获奖者|获奖人|申报人|完成人|主持人|作者|选手|同志|姓名|性别|职称|职务"
+    r"个人|人员|人选|候选人|获奖者|获奖人|申报人|完成人|主持人|(?<!工)作者(?![：:]\s*\S)|选手|同志"
+    r"|姓名|性别|职称|职务"
     r"|拟聘|拟录用|准考证|考号|考生|笔试|面试|报考"
     r"|(?:人才|专家)(?:拟?(?:认定|入选|推荐|公布|命名|表彰|资助|聘任|录用|入库|评定)|公示|表彰|评选"
     r"|获奖)?(?:名单|名录|人选|对象|库)|人才拟?(?:认定|入选)"
-    r"|(?:劳动模范|劳模|名师|工匠|带头人|特派员|教师|学生|导师|评委)"
+    r"|(?:劳动模范|劳模|名师|工匠|带头人|特派员|教师|学生|导师|评委|工作者)"
     r"(?:拟?(?:认定|入选|推荐|公布|命名|表彰|聘任|评定)|公示|评选|获奖)?(?:名单|名录|人选|对象)?"
-    r"(?:[(（][^()（）]*[)）]|如下|的公示)?[：:]?$"
+    r"(?:[(（][^()（）]*[)）])?(?:的?公示)?(?:如下)?[：:]?$"
 )
 # 单位和个人并列的标题（"先进集体和先进个人""优秀企业、优秀工作者"）：不算个人标题（agy 审阅
 # 12/09：只看"单位、""企业和"会把"单位、姓名""企业和事业单位高层次人才名单"放过去）
@@ -137,6 +140,10 @@ _MIXED_RE = re.compile(
     r"(?:集体|单位|企业|组织|机构)[和及与、](?:先进|优秀)?(?:个人|工作者)"
     r"|(?:个人|工作者)[和及与、](?:先进|优秀)?(?:集体|单位|企业|组织|机构)"
 )
+# 整份个人名单的标题（不带序号、写着"名单""库"这类字的个人标题，"2026年示例省先进个人名单"）：
+# 下面按"省直单位""省属企业"分组也还是个人，只有日期行、附件头和带单位字样的名单标题才换回来；
+# "一、先进个人"这种小节的个人，带单位字样的分组头（"二、先进集体"）就换回来（agy 审阅 12/09）
+_WHOLE_RE = re.compile(r"名单|名录|目录|清单|一览表|库")
 # 名单类标题：无"附件"头或"名单如下："写法用它开启名单区。
 _LIST_RE = re.compile(r"(?:名单|名录|目录|清单|一览表)(?:[(（][^()（）]*[)）]|如下)?[：:]?$")
 # 末尾计数括号如"（12家）"：既识别分组标题，也拦下带数量的标题防当机构名。
@@ -211,7 +218,7 @@ def text_list_entries(
     rows = [s.strip() for s in lines]
     out: list[tuple[str, str | None, str | None]] = []
     seen: set[str] = set()
-    in_list = in_attach_ref = personal = closed = False
+    in_list = in_attach_ref = personal = whole = closed = False
     region: str | None = None
     for i, line in enumerate(rows):
         prev, nxt = rows[i - 1] if i else "", rows[i + 1] if i + 1 < len(rows) else None
@@ -221,13 +228,15 @@ def text_list_entries(
             # 不读，到附件头、日期行或带单位字样的标题才换回来（agy 审阅 12/09）
             in_list, in_attach_ref, region = False, False, None
             continue
-        if _DATE_RE.match(line):  # 日期行：正文到头了
-            in_list, in_attach_ref, personal, region = False, False, False, None
+        if _DATE_RE.match(line):  # 日期行：正文到头了（联系、抄送这些块也到头了）
+            in_list, in_attach_ref, personal, whole, closed, region = (False,) * 5 + (None,)
             continue
         if m := _ATTACH_RE.match(line):  # 附件索引跳过后续编号，附件头开启名单区
             in_list, in_attach_ref, region = not m[1], bool(m[1]), None
-            # 附件索引写着个人名单（"附件：高层次人才拟认定名单"）：下面是个人（agy 审阅 12/09）
-            personal = bool(m[1] and _PERSONAL_RE.search(m[1]) and not _MIXED_RE.search(m[1]))
+            # 附件索引写着个人名单（"附件：高层次人才拟认定名单"）：下面整份是个人（agy 审阅 12/09）
+            personal = whole = bool(
+                m[1] and _PERSONAL_RE.search(m[1]) and not _MIXED_RE.search(m[1])
+            )
             closed = closed and bool(m[1])
             continue
         if in_attach_ref and _ARABIC_RE.match(line):  # 跳过紧跟附件索引的多行编号附件名
@@ -243,9 +252,11 @@ def text_list_entries(
             in_list, region, closed = False, None, closed or head
         elif org is None and _PERSONAL_RE.search(line) and not _MIXED_RE.search(line):
             personal, region = True, None  # 个人/人才分段或姓名、获奖人这类列：抑制提取
+            whole = whole or (num is None and bool(_WHOLE_RE.search(line)))
         elif _LIST_RE.search(line) and not line.startswith("关于"):  # 名单标题开启名单区
             in_list, region, closed = True, None, False
-            personal = personal and not any(w in line for w in _ORG_HINTS)
+            if any(w in line for w in _ORG_HINTS):
+                personal = whole = False
         elif line.endswith(("：", ":")) or _COUNT_PAREN_RE.search(line):
             # 地区/计数分组头、带序号又带机构分段词的分组头（"二、先进集体："）开启名单区并继承
             # 地区，其他冒号小节仅清空地区。个人那一段里不带机构分段词的分组头（"示例市："）下面
@@ -256,7 +267,7 @@ def text_list_entries(
             hint = any(w in line for w in _ORG_HINTS)
             if region or _COUNT_PAREN_RE.search(line) or (num and hint):
                 in_list = True
-                personal = personal and not hint
+                personal = personal and (whole or not hint)
         elif closed:  # 联系、抄送、页尾这些块里的行都不读
             pass
         elif arabic:  # 阿拉伯序号：名单区内或相邻序号行即尝试提取
@@ -267,7 +278,7 @@ def text_list_entries(
             is_hdr = nxt == "" or bool(nxt and _ARABIC_RE.match(nxt))
             if is_hdr or org is None:
                 hint = any(w in cn[2] for w in _ORG_HINTS)
-                personal = personal and not hint
+                personal = personal and (whole or not hint)
                 # 分组头下面是带序号的单位、或分组头带单位字样才开始读（"一、异议反映途径"下面的
                 # "1. 受理部门"不算，agy 审阅 12/09）
                 opens = is_hdr and not personal and (hint or _numbered_org(nxt, is_org))
