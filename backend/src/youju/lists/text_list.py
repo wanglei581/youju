@@ -124,14 +124,16 @@ _BLOCK_HEAD_RE = re.compile(rf"^[(（]?(?:{_BLOCK_WORDS})[^，,。；;：:]{{0,1
 # 个人/人才标题与姓名、获奖人、准考证号这类列：进入个人区抑制提取，防把人员所在单位当机构名单。
 # 这一行本身是单位名（"示例人员培训中心"）、或"先进集体和个人"这种合在一起的标题（_MIXED_RE）
 # 不算。名师、教师、工作者这类称号只在标题末尾才算，后面可以跟"公示名单""名单（排名不分先后）"
-# "名单公示如下：""名单的公示"（"名师工作室名单""工匠培育基地名单""教师发展中心名单""科技工作者之家
-# 名单"是单位）。"作者"后面跟着冒号和字的是页面顶上的发布信息（"作者：办公室"），不算
+# "名单公示如下：""名单的公示"（"（第一批）名单"这种归 _PERSONAL_INTRO_RE；"名师工作室名单""工匠
+# 培育基地名单""教师发展中心名单""科技工作者之家名单"是单位）。人才、专家后面可以带括号（"高层次
+# 人才（第一批）的公示"）。"作者"后面跟着冒号的是页面顶上的发布信息（"作者：办公室"
+# "浏览次数：100 作者："），不算
 _PERSONAL_RE = re.compile(
-    r"个人|人员|人选|候选人|获奖者|获奖人|申报人|完成人|主持人|(?<!工)作者(?![：:]\s*\S)|选手|同志"
+    r"个人|人员|人选|候选人|获奖者|获奖人|申报人|完成人|主持人|(?<!工)作者(?![：:])|选手|同志"
     r"|姓名|性别|职称|职务"
     r"|拟聘|拟录用|准考证|考号|考生|笔试|面试|报考"
-    r"|(?:人才|专家)(?:(?:拟?(?:认定|入选|推荐|公布|命名|表彰|资助|聘任|录用|入库|评定)|公示|表彰"
-    r"|评选|获奖)?(?:名单|名录|人选|对象|库)|的?公示(?:如下)?[：:]?$)|人才拟?(?:认定|入选)"
+    r"|(?:人才|专家)(?:[(（][^()（）]*[)）])?(?:(?:拟?(?:认定|入选|推荐|公布|命名|表彰|资助|聘任|录用|入库|评定)"
+    r"|公示|表彰|评选|获奖)?(?:名单|名录|人选|对象|库)|的?公示)|人才拟?(?:认定|入选)"
     r"|(?:劳动模范|劳模|名师|工匠|带头人|特派员|教师|学生|导师|评委|工作者)"
     r"(?:拟?(?:认定|入选|推荐|公布|命名|表彰|聘任|评定)|公示|评选|获奖)?(?:名单|名录|人选|对象)?"
     r"(?:[(（][^()（）]*[)）])?(?:的?公示)?(?:如下)?[：:]?$"
@@ -153,16 +155,18 @@ _MIXED_RE = re.compile(
 # 日期行、附件头就换回来（agy 审阅 12/09）
 _WHOLE_RE = re.compile(r"名单|名录|目录|清单|一览表|库|人选|对象|公示")
 # 导语里点名的个人名单（"现将2026年示例省先进个人名单予以公示。""……优秀教师名单予以公示：""现将
-# ……先进个人予以公示。"）：按逗号、句号分开的某一句里，个人这类词后面直接是"名单""人选""予以公示"
-# （中间只许"拟认定""公示"这类词），这一句不是单位和个人合在一起的（_MIXED_RE），整行也没点名单位
-# 的名单（_ORG_LIST_RE，"先进集体拟表彰名单（附件1）和先进个人拟表彰名单（附件2）""先进集体名单见
-# 附件1，先进个人名单见附件2"）才算。"任何个人如有异议……""经个人申报、专家评审，现将拟认定名单
-# 公示。""科技工作者之家名单"不算；同一段里另一句"任何单位和个人如有异议"不碍事
+# ……先进个人予以公示。""……面试名单予以公示。"）：按逗号、句号分开的某一句里，个人这类词后面直接
+# 是"名单""人选""予以公示"（中间只许括号和"拟认定""公示"这类词），这一句不是单位和个人合在一起的
+# （_MIXED_RE），整行也没点名单位的名单（_ORG_LIST_RE，"先进集体拟表彰名单（附件1）和先进个人拟表彰
+# 名单（附件2）""先进集体名单见附件1，先进个人名单见附件2"）才算。"任何个人如有异议……""经个人申报、
+# 专家评审，现将拟认定名单公示。""科技工作者之家名单"不算；同一段里另一句"任何单位和个人如有异议"
+# 不碍事
 _PERSONAL_INTRO_RE = re.compile(
     r"(?:个人|人员|人选|人才|专家|工作者|名师|教师|学生|劳模|劳动模范|工匠|带头人|特派员|导师|评委"
-    r"|候选人|获奖人|获奖者)"
+    r"|候选人|获奖人|获奖者|笔试|面试|考生|体检)(?:[(（][^()（）]*[)）])?"
     r"(?:拟?(?:认定|入选|推荐|公布|命名|表彰|聘任|聘用|录用|评定|资助|入库)|公示|表彰|评选|获奖)?"
-    r"(?:名单|名录|人选|对象|予以公示|公示如下)|拟(?:聘用?|录用)(?:人员)?(?:名单|名录|人选|对象)"
+    r"(?:名单|名录|人选|对象|予以公示|公示如下)"
+    r"|拟(?:聘用?|录用)(?:人员)?(?:名单|名录|人选|对象)"
 )
 # 单位的名单："先进集体名单""企业拟认定名单""先进集体拟表彰名单"（不含"拟聘用"："事业单位拟聘用
 # 名单"是个人）
@@ -171,7 +175,8 @@ _ORG_LIST_RE = re.compile(
     r"(?:拟?(?:认定|入选|推荐|公布|命名|表彰|评定)|公示|表彰|评选|获奖)?(?:名单|名录)"
 )
 _CLAUSE_RE = re.compile(r"[，,。；;！？!?]")
-_PAREN_PART_RE = re.compile(r"[(（][^()（）]*[)）]")
+# 导语里交代经过的"工作人员审核"不算个人（_personal_title）
+_STAFF_RE = re.compile(r"工作人员(?=审核|复核|核查|核实|初审|审查|评审)")
 # 名单类标题：无"附件"头或"名单如下："写法用它开启名单区；"……名单公示""……名单的公示"这种标题也算
 _LIST_RE = re.compile(
     r"(?:名单|名录|目录|清单|一览表)(?:[(（][^()（）]*[)）]|如下|的?公示)?[：:]?$"
@@ -244,14 +249,11 @@ def _personal_intro(line: str) -> bool:
 
 def _personal_title(line: str) -> bool:
     """个人标题、个人这类列（_PERSONAL_RE，不是单位和个人合在一起的标题）或点名个人名单的导语，整行
-    没点名单位的名单。不带序号、去掉括号里的字以后有好几句的（导语），_PERSONAL_RE 只看最后一句：
-    前面几句里顺带提到的"经企业申报、工作人员审核"不算，"现将面试名单公示如下："照样算；带序号的
-    小节（"二、先进个人，共10名"）照旧整行看（agy 审阅 12/09）。"""
+    没点名单位的名单。"经企业申报、工作人员审核、专家评审"里的"工作人员审核"不算；"经个人申报"
+    "根据《……人才认定办法》"照样算（agy 审阅 12/09）。"""
     if _ORG_LIST_RE.search(line):
         return False
-    parts = [part for part in _CLAUSE_RE.split(_PAREN_PART_RE.sub("", line)) if part.strip()]
-    numbered = _ARABIC_RE.match(line) or _CN_RE.match(line)
-    text = parts[-1] if len(parts) > 1 and not numbered else line
+    text = _STAFF_RE.sub("", line)
     return bool(_PERSONAL_RE.search(text) and not _MIXED_RE.search(text)) or _personal_intro(line)
 
 
@@ -288,7 +290,7 @@ def text_list_entries(
     rows = [s.strip() for s in lines]
     out: list[tuple[str, str | None, str | None]] = []
     seen: set[str] = set()
-    in_list = in_attach_ref = attach_index = personal = whole = body_whole = closed = False
+    in_list = attach_index = personal = whole = body_whole = closed = False
     attach_kinds: dict[int, bool] = {}  # 附件索引里写着的：第几个附件是个人名单还是单位名单
     region: str | None = None
     for i, line in enumerate(rows):
@@ -297,7 +299,7 @@ def text_list_entries(
         if not line or len(line) > _MAX_LINE:
             # 空行（含表格断开）、很长的段落：结束名单块。个人那一段不结束：下面带序号的单位照样
             # 不读，到附件头、日期行或带单位字样的标题才换回来（agy 审阅 12/09）
-            in_list, in_attach_ref, region = False, False, None
+            in_list, attach_index, region = False, False, None
             # 很长的段落里点名整份个人名单的、末尾是块头的也算（agy 审阅 12/09）
             if line and _personal_intro(line):
                 personal = whole = True
@@ -307,34 +309,32 @@ def text_list_entries(
             # 日期行：正文到头了，联系、抄送这些块、个人名单都到此为止；正文点名的整份个人名单记在
             # body_whole 里，接着管头一个附件（见 _WHOLE_RE）
             body_whole = body_whole or whole
-            in_list, in_attach_ref, personal, whole, closed, region = (False,) * 5 + (None,)
+            in_list, attach_index, personal, whole, closed, region = (False,) * 5 + (None,)
             continue
-        if m := _ATTACH_RE.match(line):  # 附件索引跳过后续编号，附件头开启名单区
+        if m := _ATTACH_RE.match(line):  # 附件头开启名单区
             number, ref = _attach_number(m[1]), m[2]
-            in_list, in_attach_ref, region = not ref, bool(ref), None
+            in_list, region = not ref, None
             attach_index = bool(ref and _ARABIC_RE.match(ref))  # 一行一个的附件索引："附件：1. ……"
-            # 附件索引、带名字的附件头写着个人名单还是单位名单：记下是第几个附件（后面光写"附件2"的
-            # 附件头按它），也马上算数（"附件2：先进个人名单"下面接着就是名单）。都没写的：头一个
-            # 附件接着正文点名的整份个人名单（日期行前面的也算），第二个起重新看；"一、先进个人"这种
-            # 小节到附件为止（agy 审阅 12/09）
-            kind = _attach_kind(ref) if ref else attach_kinds.pop(number, None)
-            if ref and kind is not None:
+            # 这个附件是不是个人名单：附件名写着的按附件名（"附件2：先进个人名单"）；没写的按附件
+            # 索引里记下的；都没有的，头一个附件接着正文点名的整份个人名单（日期行前面的也算），第二
+            # 个起不算。带名字的（附件索引、带名字的附件头）马上算数，也记下来给后面光写"附件2"的
+            # 附件头用；"一、先进个人"这种小节到附件为止（agy 审阅 12/09）
+            kind = _attach_kind(ref) if ref else None
+            if kind is None:
+                kind = attach_kinds.get(number) if ref else attach_kinds.pop(number, None)
+            if kind is None:
+                kind = (whole or body_whole) if number == 1 else False
+            if ref:
                 attach_kinds[number] = kind
-            if kind is not None:
-                whole = kind
-            elif number == 1:
-                whole = whole or body_whole
-            elif not ref:
-                whole = False
-            personal = whole
+            personal = whole = kind
             body_whole = False
             closed = closed and bool(ref)
             continue
-        if in_attach_ref and (index := _ARABIC_RE.match(line)):  # 紧跟附件索引的多行编号附件名
-            if attach_index and (kind := _attach_kind(index[2])) is not None:
+        if attach_index and (index := _ARABIC_RE.match(line)):  # 一行一个的附件索引的后几行
+            if (kind := _attach_kind(index[2])) is not None:
                 attach_kinds[_attach_number(index[1])] = kind
             continue
-        in_attach_ref = attach_index = False
+        attach_index = False
         arabic = _ARABIC_RE.match(line)
         cn = None if arabic else _CN_RE.match(line)
         num = arabic or cn
