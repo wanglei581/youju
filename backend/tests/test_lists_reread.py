@@ -417,8 +417,8 @@ def test_second_pass_stops_at_another_tables_header(monkeypatch) -> None:
 
 def test_second_pass_two_row_headers_and_lists_after_other_tables(monkeypatch) -> None:
     """先不读的时候，不带"序号"的表头行下面几行在它的名称列上有机构名称的，当新表头接着读：两行的
-    表头（"序号"上下合并、名称列在第二行）、个人名单或文件清单后面接着的名单（agy 审阅 12/08 第七轮、
-    两位独立审阅第五轮：只认带"序号"的表头时这些都读不出）。"""
+    表头（"序号"上下合并、名称列在第二行）、个人名单或文件清单后面接着的名单（agy 审阅 12/08
+    第七轮、两位独立审阅第五轮：只认带"序号"的表头时这些都读不出）。"""
     two_rows = [
         ["序号", "项目信息", None],
         [None, "项目名称", "承担单位"],
@@ -900,8 +900,10 @@ def test_second_pass_web_header_spanning_two_rows() -> None:
     group = (
         '<table><tr><td rowspan="2">序号</td><td colspan="3">负责人</td>'
         '<td rowspan="2">承担单位</td></tr><tr><td>姓名</td><td>所在单位</td><td>职称</td></tr>'
-        "<tr><td>1</td><td>示例人员</td><td>示例丙大学</td><td>教授</td><td>示例甲科技有限公司</td></tr>"
-        "<tr><td>2</td><td>示例人员</td><td>示例丁大学</td><td>教授</td><td>示例乙有限公司</td></tr>"
+        "<tr><td>1</td><td>示例人员</td><td>示例丙大学</td><td>教授</td>"
+        "<td>示例甲科技有限公司</td></tr>"
+        "<tr><td>2</td><td>示例人员</td><td>示例丁大学</td><td>教授</td>"
+        "<td>示例乙有限公司</td></tr>"
         "</table>"
     )
     assert [e.name for e in parser.parse_html_tables(group)] == [
@@ -1609,14 +1611,16 @@ def test_second_pass_web_merged_cells_in_data_rows(monkeypatch) -> None:
     assert list(parser._expanded_rows(table)) == [["甲", "乙"]]
     merged = (
         "<table><tr><td>地市</td><td>序号</td><td>{}</td><td>合作单位</td></tr>"
-        '<tr><td rowspan="2">示例市</td><td>1</td><td>示例甲科技有限公司</td><td>示例丙大学</td></tr>'
+        '<tr><td rowspan="2">示例市</td><td>1</td><td>示例甲科技有限公司</td>'
+        "<td>示例丙大学</td></tr>"
         "<tr><td>2</td><td>示例乙有限公司</td><td>示例丁大学</td></tr></table>"
     )
     assert [e.name for e in parser.parse_html_tables(merged.format("承担单位"))] == [
         "示例甲科技有限公司",
         "示例乙有限公司",
     ]
-    # 原来的读法（"单位名称"是原有的表头）读出的和以前一样（第 2 行错了列是原来就有的，另开一件跟进）
+    # 原来的读法（"单位名称"是原有的表头）读出的和以前一样（第 2 行错了列是原来就有的，另开一件
+    # 跟进）
     assert [e.name for e in parser.parse_html_tables(merged.format("单位名称"))] == [
         "示例甲科技有限公司",
         "示例丁大学",

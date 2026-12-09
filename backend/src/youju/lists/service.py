@@ -287,7 +287,8 @@ def _save(
     reread: bool = False,
     transient: bool = False,
 ) -> None:
-    """reread：按现在的规则重读一次（_rereadable）的结果。transient：临时的抓取失败（_transient）。"""
+    """reread：按现在的规则重读一次（_rereadable）的结果。transient：临时的抓取失败
+    （_transient）。"""
     if _url_too_long(url):
         return
     record = session.scalar(
@@ -369,8 +370,8 @@ def _parse_source(
     reread_paused: set[str] | None = None,
 ) -> bool:
     """读一个来源、写解析记录。paused：这一轮停取的网站（见 _fetch），回"访问过于频繁"的网站记进去。
-    reread_paused：重读时传，这一轮重读时回过验证页的网站，只停重读（见下）。要去的网站已停的不写库、
-    返回 False（下一轮照常再读），别的返回 True。"""
+    reread_paused：重读时传，这一轮重读时回过验证页的网站，只停重读（见下）。要去的网站已停的不写
+    库、返回 False（下一轮照常再读），别的返回 True。"""
     if _url_too_long(url):
         return True
     if extension not in SUPPORTED and extension != "html":

@@ -59,7 +59,8 @@ PAGES = {
     ),
     "fzggw.jiaxing.gov.cn": (
         "<div class='article'><div class='article-top'><p>示例公告</p></div>"
-        "<div class='fbrq-llcs'><span>发布日期：2026-12-04 16:27</span><span>浏览次数：次</span></div>"
+        "<div class='fbrq-llcs'><span>发布日期：2026-12-04 16:27</span>"
+        "<span>浏览次数：次</span></div>"
         f"<div class='article-conter'>{_CONTENT}</div><div class='dy-gb'><a>打印</a> <a>关闭</a>"
         "</div></div>"
     ),
@@ -67,7 +68,8 @@ PAGES = {
         "<div class='nr'><div class='nr_yd'><div class='nr_yd_title'>示例公告</div>"
         "<div class='nr_info'><div class='nr_item'>发布日期：2026-12-04</div><div class='nr_item'>"
         f"字体：[大 中 小 ]</div></div><div class='nr_content'>{_CONTENT}</div></div>"
-        "<div class='nr_pc'><h1>示例公告</h1><div class='nr_ly'>发布日期：2026-12-04 字体：[大 中 小]"
+        "<div class='nr_pc'><h1>示例公告</h1>"
+        "<div class='nr_ly'>发布日期：2026-12-04 字体：[大 中 小]"
         f" 浏览次数：</div><div class='nr_text'>{_CONTENT}</div></div></div>"
     ),
     "wap.miit.gov.cn": (
@@ -154,7 +156,8 @@ def test_site_text_rule_falls_back_when_box_has_no_body(monkeypatch) -> None:
 
 def test_styled_qr_block_is_not_proof_for_refetch() -> None:
     """gdee 的二维码块带行内样式：取正文时照样跳过，但 refetch-bodies 核对时不拿它作证（行内样式
-    只认普通排版，见 outside_body_lines），所以这类网站预览里归"其他变化"，看过再加 --include-changed。"""
+    只认普通排版，见 outside_body_lines），所以这类网站预览里归"其他变化"，看过再加
+    --include-changed。"""
     page = _page("gdee.gd.gov.cn")
     url = "https://gdee.gd.gov.cn/ggtz3126/content/post_1.html"
     assert "扫一扫" not in parse_detail(page, url).body_text
@@ -171,8 +174,8 @@ def test_site_text_rule_only_for_its_host() -> None:
 
 
 def test_removed_lines_are_page_words_for_refetch() -> None:
-    """youju refetch-bodies 核对去掉的行时，按同一个正文区找正文外面的字：二维码块（_SITE_TEXT_JUNK）
-    也算正文外面的（这里去掉了它的行内样式，带样式的见下一个测试）。"""
+    """youju refetch-bodies 核对去掉的行时，按同一个正文区找正文外面的字：二维码块
+    （_SITE_TEXT_JUNK）也算正文外面的（这里去掉了它的行内样式，带样式的见下一个测试）。"""
     lines = outside_body_lines(_page("swt.sc.gov.cn"), "https://swt.sc.gov.cn/a.shtml")
     assert lines is not None
     assert "示例公告" in lines and "上一篇：下一篇：" in lines
@@ -231,7 +234,8 @@ def test_two_site_text_boxes_fall_back(host, extra, monkeypatch) -> None:
 
 
 def test_gdee_qr_block_with_body_lines_is_kept() -> None:
-    """二维码块只跳过块里就那一句的；落款和二维码放在同一个块里时整块照旧收，不丢落款（agy 12/08）。"""
+    """二维码块只跳过块里就那一句的；落款和二维码放在同一个块里时整块照旧收，不丢落款
+    （agy 12/08）。"""
     page = _page("gdee.gd.gov.cn").replace(
         f"{_CONTENT}<div style='{_GDEE_QR_STYLE}'>",
         "".join(f"<p>{line}</p>" for line in BODY[:2])
