@@ -53,16 +53,22 @@ _NAME_HEADERS_MORE = (
     "申请单位",
     "发榜单位",
     "揭榜单位",
+    "中榜单位",
     "申报主体",
     "运营主体",
     "实施主体",
+    "建设主体",
     "参赛单位",
     "参赛企业",
+    "参赛机构",
     "申请人名称",
     "法人名称",
     "服务商名称",
     "事务所名称",
     "社会组织名称",
+    "养殖场名称",
+    "个体户名称",
+    "商户名称",
 )
 # 第二遍整格相等才认的：别的列名里也常有这几个字（"开户银行名称"是企业的开户行）。不收单写
 # "机构"的：网页排版用的表格里导航常有一格"机构"；也不收"保险机构"：类别一列常写着它（"保险机构"
@@ -81,7 +87,7 @@ _SECOND_ENDINGS = tuple(
 )
 # 词后面加"名单"的（"建设单位名单"）也算，但这一行要有两种以上的字：只有一格（或合并成一格）的
 # "2026年建设单位名单"是表格的标题，下面的列不一定是这些单位
-_SECOND_LIST_ENDINGS = tuple(f"{term}名单" for term in _NAME_HEADERS_MORE)
+_SECOND_LIST_ENDINGS = tuple(f"{term}名单" for term in _NAME_HEADERS_MORE) + ("商户名单",)
 # 第二遍：合在一起的名称列表头（"项目及承担单位""平台和依托单位名称"）——前一段、"及""和""与"、
 # 第二遍的词（_SECOND_ENDINGS），见 _combined_unit
 _COMBINED_HEADER = re.compile(
@@ -93,10 +99,30 @@ _COMBINED_FRONTS = (
     "项目", "课题", "任务", "平台", "基地", "中心", "实验室",
     "工程", "产品", "成果", "作品", "案例", "名称",
 )  # fmt: skip
-# 第二遍：整格是这些字、又没有第二遍名称列的行，也是别的表的表头（个人名单、专家名单、推荐汇总表
-# 等）；以"姓名"结尾的格（"专家姓名""负责人姓名"）也算（_foreign_word）。类别一列也可能整格写着
-# "推荐单位""主管部门"，所以当前表头下的数据行（_data_row）不算
-_FOREIGN_HEADERS = ("姓名", "所在单位", "工作单位", "推荐单位", "主管部门", "职称", "职务", "专家")
+# 第二遍：整格是这些字、又没有第二遍名称列的行，也是别的表的表头（个人名单、专家名单、推荐汇总表、
+# 节目和作品名单等）；以"姓名"结尾的格（"专家姓名""负责人姓名"）也算（_foreign_word）。类别一列
+# 也可能整格写着"推荐单位""主管部门"，所以当前表头下的数据行（_data_row）不算
+_FOREIGN_HEADERS = (
+    "姓名",
+    "所在单位",
+    "工作单位",
+    "推荐单位",
+    "主管部门",
+    "报送单位",
+    "演出单位",
+    "作品名称",
+    "节目名称",
+    "职称",
+    "职务",
+    "专家",
+)
+# 第二遍兜底表头（整行没有 _NAME_HEADERS_MORE / _NAME_HEADERS_MORE_EXACT 时才用，见
+# _second_header_cells）：只在带"序号"格且整行不含 _foreign_word、_PERSON_HEADERS 时生效。
+# 先认实体/单位兜底（整格相等、不去括号），再认名称兜底（整行不能另有单位/机构类表头格）
+_SECOND_FALLBACK_EXACT = ("个体工商户", "单位")
+_SECOND_FALLBACK_NAME_EXACT = ("名称",)
+_SECOND_FALLBACK_NAME_ENDINGS = ("平台名称", "车间名称")
+_UNIT_COLUMN_ENDINGS = ("单位", "企业", "机构", "主体", "公司", "高校", "院校")
 # 第二遍：表头字的结尾（见 _header_word）
 _HEADER_WORD_ENDINGS = ("单位", "企业", "机构", "名称", "高校", "院校")
 # 第二遍：两行表头的第二行在名称列上写的、只说名称的字（"承担单位"跨两列，下面分"名称""地址"；
@@ -354,10 +380,12 @@ def _second_header_cells(headers: list[str]) -> Iterator[int]:
     （数据格里也常有第二遍的词，"……项目建设单位为……"这种长句不算），按"/"分开的某一段去掉末尾的
     标记以后以 _SECOND_ENDINGS 结尾（"申报主体类别"这种类别列不算；以 _SECOND_LIST_ENDINGS 结尾
     的要这一行有两种以上的字），或整格等于 _NAME_HEADERS_MORE_EXACT；不带人员字样（"依托单位
-    联系人"）。"""
+    联系人"）。整行都没有时，带"序号"格且整行不含 _foreign_word、_PERSON_HEADERS 的行再依次按
+    _SECOND_FALLBACK_EXACT 和名称兜底找。"""
     endings = (
         _SECOND_ENDINGS + _SECOND_LIST_ENDINGS if len(set(headers) - {""}) > 1 else _SECOND_ENDINGS
     )
+    found = False
     for i, header in enumerate(headers):
         bare = _HEADER_NOTE.sub("", header)
         if (
@@ -368,7 +396,44 @@ def _second_header_cells(headers: list[str]) -> Iterator[int]:
             )
             and not any(term in header for term in _PERSON_HEADERS)
         ):
+            found = True
             yield i
+    if (
+        found
+        or not _sequence_header(headers)
+        or _foreign_header(headers)
+        or any(term in cell for cell in headers for term in _PERSON_HEADERS)
+    ):
+        return
+    for i, header in enumerate(headers):
+        if _trim_marks(header) in _SECOND_FALLBACK_EXACT:
+            found = True
+            yield i
+    if found or _has_unit_header(headers):
+        return
+    for i, header in enumerate(headers):
+        bare = _HEADER_NOTE.sub("", header)
+        if _trim_marks(header) in _SECOND_FALLBACK_NAME_EXACT or (
+            len(_strip_marks(bare)) <= _SECOND_HEADER_CHARS
+            and any(
+                _strip_marks(part).endswith(_SECOND_FALLBACK_NAME_ENDINGS)
+                for part in bare.split("/")
+            )
+        ):
+            yield i
+
+
+def _has_unit_header(headers: list[str]) -> bool:
+    """第二遍：这一行有没有单位/机构类表头格（去掉括号说明后不超过 _SECOND_HEADER_CHARS 字、
+    按"/"分开的某一段去掉"名单"后以 _UNIT_COLUMN_ENDINGS 结尾）。"""
+    for cell in headers:
+        bare = _HEADER_NOTE.sub("", cell)
+        if len(_strip_marks(bare)) <= _SECOND_HEADER_CHARS and any(
+            _strip_marks(part).removesuffix("名单").endswith(_UNIT_COLUMN_ENDINGS)
+            for part in bare.split("/")
+        ):
+            return True
+    return False
 
 
 def _data_row(cells: list[str], indices: tuple[int, int | None, int | None, int | None]) -> bool:
