@@ -1570,6 +1570,11 @@ def _cmd_parse_lists(args: argparse.Namespace) -> int:
             f"规则找不到名称列、请 AI 认列的表格 {report.ai_tables_tried} 张，"
             f"AI 认出并抽到机构名称的 {report.ai_tables_found} 张"
         )
+    if report.rereads or report.rereads_pending:
+        print(
+            f"按现在的规则重读以前没读出的名单来源 {report.rereads} 个，"
+            f"留到下一轮 {report.rereads_pending} 个"
+        )
     print("各类别条目数：" + ("，".join(f"{k} {v}" for k, v in report.categories.items()) or "无"))
     print("失败原因分布：" + ("，".join(f"{k} {v}" for k, v in report.failures.items()) or "无"))
     print("抽样（最多10条）：")
@@ -3241,7 +3246,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--ai-rule", action="store_true", help="通用规则识别出来了也让 AI 写抓取规则")
     p.set_defaults(func=_cmd_try_source)
 
-    p = sub.add_parser("parse-lists", help="补详情并解析政府名单表格和附件（单次最多200个附件）")
+    p = sub.add_parser(
+        "parse-lists",
+        help="补详情并解析政府名单表格和附件（单次最多200个附件，另按现在的规则最多重读100个）",
+    )
     p.add_argument(
         "--since",
         type=date.fromisoformat,

@@ -394,6 +394,57 @@ _SITE_BODY_SELECTORS = {
     # 按完整类名匹配：标题 zw-title、发布信息和"【打印】""分享到"所在的 zw-info 是别的元素
     "gdstc.gd.gov.cn": '//*[contains(concat(" ", normalize-space(@class), " "), " zw ")]',
 }
+
+
+def _class_xpath(name: str) -> str:
+    """按完整类名匹配的元素（class 里有这个词，不是只含这几个字母）。"""
+    return f'//*[contains(concat(" ", normalize-space(@class), " "), " {name} ")]'
+
+
+# 只用来取正文的网站正文区（12/08 线上正文夹着"字号""浏览次数""分享到""首页 >""打印本页"
+# "上一篇/下一篇"的 9 个网站，每个网站抽 30 页左右核过）。和上面的不同：找发文机关、文号、发布日期
+# 仍按原来的正文区（_body_node），结果和以前一样——正文区收窄以后，标题落到"正文前面的字"里，
+# 标题里提到的别的文件的文号（"关于废止……〔2021〕38号……的通知"）会被当成这份文件的文号。
+# 网站改版、页面上找不到这里写的元素（或不到 20 字）、有字或图片的不止一个（分不清哪个是正文）、
+# 或者框里取出来的算不上正文（只有一张图片这类）时，照旧用原来的正文区（_text_node）。
+_SITE_TEXT_SELECTORS = {
+    # 广东生态环境厅：通用规则选到 .content（"现在位置"、来源、"【字体：小 中 大】""分享到"）
+    "gdee.gd.gov.cn": '//*[@id="logPanel"]',
+    # 四川商务厅：通用规则选到 .news-detail（标题、来源、浏览量、相关附件、上一篇/下一篇）
+    "swt.sc.gov.cn": _class_xpath("news-d-ct"),
+    # 泰州商务局：.content（"首页 >"、信息来源、浏览次数、"扫一扫"、"打印此页""关闭窗口"）
+    "swj.taizhou.gov.cn": _class_xpath("wzzw-article"),
+    # 舟山生态环境局：电脑版、手机版两份都在页面上，通用规则选到包着两份的外框（正文存了两遍，
+    # 还带"您现在的位置""字号：[大 中 小]"）
+    "zshbj.zhoushan.gov.cn": '//*[@id="div_content"]',
+    # 嘉兴科技局：#zoom 是空的，正文在 .cnt-1 下面不带类名的 div 里；通用规则选到 .content
+    # （"首页 >"、发布日期、访问次数、"打印本页"）
+    "kjj.jiaxing.gov.cn": _class_xpath("cnt-1") + "/div",
+    # 嘉兴发改委：.article（标题、浏览次数、"打印""关闭"）
+    "fzggw.jiaxing.gov.cn": _class_xpath("article-conter"),
+    # 浙江市场监管局：电脑版 .nr_text、手机版 .nr_content，通用规则选到包着两份的 .nr（正文存了
+    # 两遍，带"字体：[大 中 小]"、浏览次数）
+    "zjamr.zj.gov.cn": _class_xpath("nr_text"),
+    # 工信部（电脑版、手机版同一模板）：.cmain（"发文机关""标 题"信息框、发布时间、
+    # "【返回顶部】【关闭窗口】【打印本页】"）
+    "wap.miit.gov.cn": '//*[@id="con_con"]',
+    "www.miit.gov.cn": '//*[@id="con_con"]',
+}
+# 和 _SITE_TEXT_SELECTORS 配套、只在取正文时跳过的块（XPath 相对正文区）
+_SITE_TEXT_JUNK = {
+    # 广东生态环境厅：正文区末尾的"扫一扫在手机打开当前页"二维码块。只认块里就这一句的（二维码
+    # 本身是空的 div）：正文段落要是和二维码放在同一个块里，整块照旧收，不丢正文
+    "gdee.gd.gov.cn": './/div[div[@id="qrcode"]][normalize-space()="扫一扫在手机打开当前页"]',
+}
+# 电脑版、手机版两份正文都在页面上的网站：手机版那份（正文只取电脑版，见上）。youju refetch-bodies
+# 核对去掉的行时手机版那份不作证（outside_body_lines）：两份要是不一样，电脑版缺的段落会被当成
+# 网页上的字
+_SITE_TEXT_COPIES = {
+    "zshbj.zhoushan.gov.cn": '//*[@id="mobile"]',
+    "zjamr.zj.gov.cn": _class_xpath("nr_yd"),
+}
+# 正文框里没有字、只有这些的（扫描图、内嵌的 PDF 等）也算一个框（_text_node 数框时用）
+_MEDIA = ".//img|.//iframe|.//embed|.//object|.//video"
 # 防护页：标题和正文前 500 字里有这些字的，整页当成验证码、限流或要开脚本的挡页，不取（D-013）
 _PROTECTION = re.compile(
     r"验证码|人机验证|安全验证|访问过于频繁|异常访问|请开启.{0,12}JavaScript", re.I
@@ -2372,6 +2423,45 @@ def _body_node(root: etree._Element, host: str | None = None) -> etree._Element 
     return _density_body_node(root)
 
 
+def _skipped_blocks(node: etree._Element, host: str, *, site_text: bool = False) -> frozenset:
+    """正文区里取正文时跳过的块：_SITE_JUNK；用 _SITE_TEXT_SELECTORS 的框时再加 _SITE_TEXT_JUNK。"""
+    paths = [_SITE_JUNK.get(host), _SITE_TEXT_JUNK.get(host) if site_text else None]
+    return frozenset(e for path in paths if path for e in node.xpath(path))
+
+
+def _no_body(lines: list[str]) -> bool:
+    """取出来的字算不上正文：不到 30 字，或者只有"点击正文"这类下载入口（PDF-only 页面）。"""
+    text = "\n".join(lines)
+    return len(text) < 30 or ("点击正文" in text and not any(len(line) > 60 for line in lines))
+
+
+def _text_node(
+    root: etree._Element,
+    host: str,
+    main_node: etree._Element | None,
+    dialogs: frozenset = frozenset(),
+) -> tuple[etree._Element | None, frozenset]:
+    """取正文用的正文区和区里跳过的块。_SITE_TEXT_SELECTORS 的网站先用那里写的框；框找不到、
+    有字或有图片、内嵌文件（_MEDIA）的框不止一个（分不清哪个是正文；只有一张扫描图、一个内嵌
+    PDF 的正文框也算一个）、唯一的框不到 20 字，或者框里取出来的算不上正文（只有一张图片这类）
+    时，照旧用原来的正文区 main_node（_body_node 选的，和加这些规则以前完全一样）。原来就找不到
+    正文区的（main_node 是 None）不用这些框、照旧记找不到：这些规则只是把找到的正文区换成更准的
+    框；图解页这类正文是一张图的，框里只剩一行"政策原文：网址"，不能当正文。parse_detail 和
+    outside_body_lines 都用这里，refetch-bodies 核对去掉的行时和取正文是同一个区。"""
+    if main_node is None:
+        return None, frozenset()
+    selector = _SITE_TEXT_SELECTORS.get(host)
+    boxes = (
+        [n for n in root.xpath(selector) if _plain_lines(n) or n.xpath(_MEDIA)] if selector else []
+    )
+    if len(boxes) == 1 and len(" ".join(_plain_lines(boxes[0]))) >= 20:
+        node = boxes[0]
+        skipped = _skipped_blocks(node, host, site_text=True)
+        if not _no_body(_plain_lines(node, skipped | dialogs)):
+            return node, skipped
+    return main_node, _skipped_blocks(main_node, host)
+
+
 def _longest(nodes: list[etree._Element]) -> etree._Element | None:
     """够长（20 字以上）的里面最长的一个。"""
     candidates = [n for n in nodes if len(" ".join(_plain_lines(n))) >= 20]
@@ -2874,17 +2964,25 @@ def outside_body_lines(html_text: str, url: str) -> list[str] | None:
         return None
     body = root.xpath("//body")
     host = (urlsplit(url).hostname or "").lower()
-    node = _body_node(root, host)
+    dialogs = frozenset(_search_throttle_dialogs(root, url))
+    main_node = _body_node(root, host)
+    node, skipped = _text_node(root, host, main_node, dialogs)
     if not body or node is None:
         return None
+    # _SITE_TEXT_COPIES 的手机版那份不作证：不管正文区是规则里的框，还是原来的正文区恰好就是电脑版
+    # 那块（或包着电脑版、不包手机版）。正文区本身和包着正文区的除外
+    copy_path = _SITE_TEXT_COPIES.get(host)
+    copies = frozenset(
+        e
+        for e in (root.xpath(copy_path) if copy_path else [])
+        if e is not node and e not in node.iterancestors()
+    )
     # 从 body 开始遍历前，也检查 html 等祖先；隐藏祖先不能被可见子元素“覆盖”。
     if any(
         _unproven_page_element(parent) or not _plain_layout_style(parent.get("style") or "")
         for parent in body[0].iterancestors()
     ):
         return []
-    junk = _SITE_JUNK.get(host)
-    skipped = frozenset(node.xpath(junk)) if junk else frozenset()
     parts: list[str] = []
 
     def visit(element: etree._Element, inside: bool) -> None:
@@ -2892,6 +2990,11 @@ def outside_body_lines(html_text: str, url: str) -> list[str] | None:
         if not isinstance(element.tag, str):
             return
         if _unproven_page_element(element):
+            return
+        if element in copies:
+            # 整块不收，前后照样断开（和 _plain_lines 在块级元素后换行一样）
+            if element.tag.lower() in _BLOCK_TAGS:
+                parts.append("\n")
             return
         # 四川真实页面的浅色外框：只认这个已核实的容器和唯一声明，不一般性放行背景/前景颜色。
         known_background = (
@@ -3075,7 +3178,10 @@ def parse_detail(html_text: str, url: str) -> DetailResult:
     if needs_body and _PROTECTION.search(_page_words(root, dialogs)):
         return DetailResult(failure_reason="防护页或验证码")
     host = (urlsplit(url).hostname or "").lower()
-    node = _body_node(root, host)
+    # meta：原来的正文区，找发文机关、文号、发布日期都按它（和以前一样）；node：取正文的正文区，
+    # _SITE_TEXT_SELECTORS 的网站可能更窄（见 _text_node）
+    meta = _body_node(root, host)
+    node, skipped = _text_node(root, host, meta, dialogs)
     verified = frozenset(root.xpath(_VERIFIED_BODY)) if needs_body else frozenset()
     if needs_body and (
         node is None or not (node in verified or any(a in verified for a in node.iterancestors()))
@@ -3091,17 +3197,20 @@ def parse_detail(html_text: str, url: str) -> DetailResult:
             failure_reason=None if attachments else "未识别到正文容器",
             page_titles=_page_titles(root),
         )
-    junk = _SITE_JUNK.get(host)
-    lines = _plain_lines(node, (frozenset(node.xpath(junk)) if junk else frozenset()) | dialogs)
+    lines = _plain_lines(node, skipped | dialogs)
     raw_body = "\n".join(lines)
     # 找发文机关、文号、发布日期的范围：页面上正文节点前面的字（最后 700 字）。按节点所在的位置
     # 截，不按正文第一句在整页文字里第一次出现的地方截（标题在上面重复一遍时会截早，漏掉中间的
-    # 发布信息）；正文不在页面结构里（从页面自带脚本里取的）时用整页前 700 字
-    before = _lines_before(body[0], node, dialogs) if body else None
+    # 发布信息）；正文不在页面结构里（从页面自带脚本里取的）时用整页前 700 字。
+    # 节点用原来的正文区 meta；它没选到（只选到 _SITE_TEXT_SELECTORS 的框）时和以前没选到正文区
+    # 一样，用整页前 700 字、不看正文的行。正文的行也按 meta、跳过的块也按原来的取（不加
+    # _SITE_TEXT_JUNK；meta 恰好就是框时也一样），发文机关、文号和以前一字不差
+    meta_lines = [] if meta is None else _plain_lines(meta, _skipped_blocks(meta, host) | dialogs)
+    before = _lines_before(body[0], meta, dialogs) if body and meta is not None else None
     prefix = "\n".join(before)[-700:] if before is not None else plain[:700]
     attachments = _attachments(root, url)
     # PDF-only 页面只有下载入口，HTML 正文为空；仍保留附件题录。
-    if len(raw_body) < 30 or ("点击正文" in raw_body and not any(len(line) > 60 for line in lines)):
+    if _no_body(lines):
         raw_body = ""
     if needs_body and not (
         len(raw_body) >= _COMPLETE_MIN and "。" in raw_body and not _PROTECTION.search(raw_body)
@@ -3110,8 +3219,8 @@ def parse_detail(html_text: str, url: str) -> DetailResult:
     return DetailResult(
         body_text=redact_sensitive(raw_body),
         raw_body=raw_body,
-        issuer=_issuer(lines, root, prefix),
-        doc_number=_doc_number(lines, root, prefix),
+        issuer=_issuer(meta_lines, root, prefix),
+        doc_number=_doc_number(meta_lines, root, prefix),
         publish_date=_publish_date(root, prefix),
         attachments=attachments,
         failure_reason=None if raw_body or attachments else "未识别到正文或附件",
