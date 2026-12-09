@@ -95,13 +95,15 @@ _DATE_RE = re.compile(
     r"|[〇○零OＯ0一二三四五六七八九]{4}年"
     r"[一二三四五六七八九十]{1,3}月[一二三四五六七八九十]{1,3}日)$"
 )
-# 附件行：冒号后带文字是正文附件索引（跳过后续编号），否则开启附件名单区。
-_ATTACH_RE = re.compile(r"^附件\s*[\d一二三四五六七八九十]*\s*(?:[：:]\s*(\S.*)|[：:]?)$")
+# 附件行：冒号后带文字是正文附件索引（跳过后续编号），否则开启附件名单区。分组 1 是附件编号。
+_ATTACH_RE = re.compile(r"^附件\s*([\d一二三四五六七八九十]*)\s*(?:[：:]\s*(\S.*)|[：:]?)$")
+# 头一个附件的编号（"附件""附件1""附件一"）
+_FIRST_ATTACH = ("", "1", "01", "一")
 # 句末标点与公示/联系/导航/页尾这类收尾词：退出名单区，防正文、联系单位、导航链接、页尾的主办单位
 # 误读。收尾词在行首（去掉序号以后，"（一）联系方式""1. 受理部门"也算）才算，免得句子里提一句就
 # 挡掉。_BLOCK_WORDS 是联系、受理、抄送、页尾这些块的块头词，块头下面几行是这些单位
 _BLOCK_WORDS = (
-    r"抄送|主送|联系(?:方式|人|电话|地址|邮箱|单位|部门)|受理(?:单位|部门|机构)|"
+    r"抄送|主送|联系(?:方式|人|电话|地址|邮箱|单位|部门)|受理(?:单位|部门|机构|投诉|举报)|"
     r"异议(?:受理|反映|处理|申诉)|监督(?:举报|电话|单位|部门)|举报(?:投诉|电话|单位|部门)|投诉|"
     r"咨询(?:电话|单位|部门)|网站导航|友情链接|主办单位|承办单位|协办单位|技术支持"
 )
@@ -134,25 +136,36 @@ _PERSONAL_RE = re.compile(
     r"(?:拟?(?:认定|入选|推荐|公布|命名|表彰|聘任|评定)|公示|评选|获奖)?(?:名单|名录|人选|对象)?"
     r"(?:[(（][^()（）]*[)）])?(?:的?公示)?(?:如下)?[：:]?$"
 )
-# 单位和个人并列的标题（"先进集体和先进个人""优秀企业、优秀工作者"）：不算个人标题（agy 审阅
-# 12/09：只看"单位、""企业和"会把"单位、姓名""企业和事业单位高层次人才名单"放过去）
+# 单位和个人并列的标题（"先进集体和先进个人""先进集体和劳动模范""企业名单和个人名单"）：不算个人
+# 标题（agy 审阅 12/09：只看"单位、""企业和"会把"单位、姓名""企业和事业单位高层次人才名单"放过去）
+_MIXED_PERSON = r"(?:个人|工作者|劳动模范|劳模|教师|名师|工匠)"
+_MIXED_ORG = r"(?:集体|单位|企业|组织|机构)"
 _MIXED_RE = re.compile(
-    r"(?:集体|单位|企业|组织|机构)[和及与、](?:先进|优秀)?(?:个人|工作者)"
-    r"|(?:个人|工作者)[和及与、](?:先进|优秀)?(?:集体|单位|企业|组织|机构)"
+    rf"{_MIXED_ORG}(?:名单)?[和及与、](?:先进|优秀|模范|教学)?{_MIXED_PERSON}"
+    rf"|{_MIXED_PERSON}(?:名单)?[和及与、](?:先进|优秀|示范)?{_MIXED_ORG}"
 )
-# 整份个人名单的标题（不带序号、写着"名单""库"这类字的个人标题，"2026年示例省先进个人名单"）：
-# 下面按"省直单位""省属企业"分组也还是个人，只有日期行、附件头和带单位字样的名单标题才换回来；
-# "一、先进个人"这种小节的个人，带单位字样的分组头（"二、先进集体"）就换回来（agy 审阅 12/09）
-_WHOLE_RE = re.compile(r"名单|名录|目录|清单|一览表|库")
-# 句号导语里点名的个人名单（"现将2026年示例省先进个人名单予以公示。"）：个人这类词后面直接是"名单"
-# （中间只许"拟认定""公示"这类词）才算，"任何个人如有异议……""经个人申报、专家评审，现将拟认定名单
-# 公示。""科技工作者之家名单"不算
+# 整份个人名单的标题（不带序号、写着"名单""人选""公示"这类字的个人标题，"2026年示例省先进个人
+# 名单""关于2026年示例省先进个人的公示"）：下面按"省直单位""省属企业"分组也还是个人，带单位字样
+# 的名单标题、日期行才换回来；正文点名的整份个人名单还接着管头一个附件（落款日期后面的也算，附件里
+# 的名单常常不再写标题），第二个起的附件、写着单位字样的附件索引重新看。"一、先进个人"这种小节的
+# 个人，带单位字样的分组头（"二、先进集体"）、日期行、附件头就换回来（agy 审阅 12/09）
+_WHOLE_RE = re.compile(r"名单|名录|目录|清单|一览表|库|人选|对象|公示")
+# 导语里点名的个人名单（"现将2026年示例省先进个人名单予以公示。""……优秀教师名单予以公示："）：按
+# 逗号、句号分开的某一句里，个人这类词后面直接是"名单""人选"（中间只许"拟认定""公示"这类词），这
+# 一句又没点名单位的名单（_MIXED_RE、_ORG_LIST_RE）才算。"任何个人如有异议……""经个人申报、专家
+# 评审，现将拟认定名单公示。""科技工作者之家名单"不算；同一段里另一句"任何单位和个人如有异议"不碍事
 _PERSONAL_INTRO_RE = re.compile(
-    r"(?:个人|人员|人选|人才|专家|工作者|名师|教师|学生|劳模|劳动模范|工匠|带头人|特派员|导师|评委)"
-    r"(?:拟?(?:认定|入选|推荐|公布|命名|表彰|聘任|录用|评定)|公示|表彰|评选|获奖)?(?:名单|名录)"
+    r"(?:个人|人员|人选|人才|专家|工作者|名师|教师|学生|劳模|劳动模范|工匠|带头人|特派员|导师|评委"
+    r"|候选人|获奖人|获奖者)"
+    r"(?:拟?(?:认定|入选|推荐|公布|命名|表彰|聘任|聘用|录用|评定|资助|入库)|公示|表彰|评选|获奖)?"
+    r"(?:名单|名录|人选|对象)|拟(?:聘用?|录用)(?:人员)?(?:名单|名录|人选|对象)"
 )
-# 名单类标题：无"附件"头或"名单如下："写法用它开启名单区。
-_LIST_RE = re.compile(r"(?:名单|名录|目录|清单|一览表)(?:[(（][^()（）]*[)）]|如下)?[：:]?$")
+_ORG_LIST_RE = re.compile(r"(?:集体|单位|企业|组织|机构)(?:[(（][^()（）]*[)）])?(?:名单|名录)")
+_CLAUSE_RE = re.compile(r"[，,。；;！？!?]")
+# 名单类标题：无"附件"头或"名单如下："写法用它开启名单区；"……名单公示""……名单的公示"这种标题也算
+_LIST_RE = re.compile(
+    r"(?:名单|名录|目录|清单|一览表)(?:[(（][^()（）]*[)）]|如下|的?公示)?[：:]?$"
+)
 # 末尾计数括号如"（12家）"：既识别分组标题，也拦下带数量的标题防当机构名。
 _COUNT_PAREN_RE = re.compile(r"[(（]\s*共?\s*\d+\s*[家个项批所户处]\s*[)）]\s*[：:]?$")
 # 阿拉伯序号行：排除四位年份防误切标题，支持 1. / 2． / 3、 / （4） / 5 写法。
@@ -211,6 +224,21 @@ def _closing(line: str) -> bool:
     return bool(_CLOSE_RE.search(num[2] if num else line))
 
 
+def _personal_intro(line: str) -> bool:
+    """导语里点名整份个人名单（_PERSONAL_INTRO_RE，按逗号、句号分开一句一句看）。"""
+    return any(
+        _PERSONAL_INTRO_RE.search(part)
+        and not _MIXED_RE.search(part)
+        and not _ORG_LIST_RE.search(part)
+        for part in _CLAUSE_RE.split(line)
+    )
+
+
+def _personal_title(line: str) -> bool:
+    """个人标题、个人这类列（_PERSONAL_RE，不是单位和个人合在一起的标题）或点名个人名单的导语。"""
+    return bool(_PERSONAL_RE.search(line) and not _MIXED_RE.search(line)) or _personal_intro(line)
+
+
 def _numbered_org(line: str | None, is_org: Callable[[str], bool]) -> bool:
     """带阿拉伯序号、去掉序号是单位名的行。"""
     num = _ARABIC_RE.match(line) if line else None
@@ -225,7 +253,7 @@ def text_list_entries(
     rows = [s.strip() for s in lines]
     out: list[tuple[str, str | None, str | None]] = []
     seen: set[str] = set()
-    in_list = in_attach_ref = personal = whole = closed = False
+    in_list = in_attach_ref = personal = whole = body_whole = closed = False
     region: str | None = None
     for i, line in enumerate(rows):
         prev, nxt = rows[i - 1] if i else "", rows[i + 1] if i + 1 < len(rows) else None
@@ -234,17 +262,35 @@ def text_list_entries(
             # 空行（含表格断开）、很长的段落：结束名单块。个人那一段不结束：下面带序号的单位照样
             # 不读，到附件头、日期行或带单位字样的标题才换回来（agy 审阅 12/09）
             in_list, in_attach_ref, region = False, False, None
+            # 很长的段落里点名整份个人名单的、末尾是块头的也算（agy 审阅 12/09）
+            if line and _personal_intro(line):
+                personal = whole = True
+            closed = closed or bool(line and _CLOSE_HEAD_RE.search(line))
             continue
-        if _DATE_RE.match(line):  # 日期行：正文到头了（联系、抄送这些块也到头了）
+        if _DATE_RE.match(line):
+            # 日期行：正文到头了，联系、抄送这些块、个人名单都到此为止；正文点名的整份个人名单记在
+            # body_whole 里，接着管头一个附件（见 _WHOLE_RE）
+            body_whole = body_whole or whole
             in_list, in_attach_ref, personal, whole, closed, region = (False,) * 5 + (None,)
             continue
         if m := _ATTACH_RE.match(line):  # 附件索引跳过后续编号，附件头开启名单区
-            in_list, in_attach_ref, region = not m[1], bool(m[1]), None
-            # 附件索引写着个人名单（"附件：高层次人才拟认定名单"）：下面整份是个人（agy 审阅 12/09）
-            personal = whole = bool(
-                m[1] and _PERSONAL_RE.search(m[1]) and not _MIXED_RE.search(m[1])
-            )
-            closed = closed and bool(m[1])
+            number, ref = m[1], m[2]
+            in_list, in_attach_ref, region = not ref, bool(ref), None
+            if number in _FIRST_ATTACH:
+                # 头一个附件（"附件""附件1""附件：公示名单"）接着正文点名的整份个人名单（日期行
+                # 前面的也算）；附件索引写着个人名单的下面整份是个人，写着单位字样的重新看；
+                # "一、先进个人"这种小节到此为止（agy 审阅 12/09）
+                if ref and _personal_title(ref):
+                    whole = True
+                elif ref and any(w in ref for w in _ORG_HINTS):
+                    whole = False
+                else:
+                    whole = whole or body_whole
+                personal = whole
+            elif not ref:  # 第二个起的附件重新看；附件索引里第二个起的附件名不管
+                personal = whole = False
+            body_whole = False
+            closed = closed and bool(ref)
             continue
         if in_attach_ref and _ARABIC_RE.match(line):  # 跳过紧跟附件索引的多行编号附件名
             continue
@@ -257,9 +303,9 @@ def text_list_entries(
         head = bool(_CLOSE_HEAD_RE.search(line) or _BLOCK_HEAD_RE.match(body))
         if head or _CLOSE_RE.search(body):  # 句末标点或公示/联系/导航/页尾收尾行：退出名单区
             in_list, region, closed = False, None, closed or head
-            if _PERSONAL_INTRO_RE.search(line) and not _MIXED_RE.search(line):
+            if _personal_intro(line):
                 personal = whole = True  # 句号导语点名整份个人名单（agy 审阅 12/09）
-        elif org is None and _PERSONAL_RE.search(line) and not _MIXED_RE.search(line):
+        elif org is None and _personal_title(line):
             personal, region = True, None  # 个人/人才分段或姓名、获奖人这类列：抑制提取
             whole = whole or (num is None and bool(_WHOLE_RE.search(line)))
         elif _LIST_RE.search(line) and not line.startswith("关于"):  # 名单标题开启名单区
