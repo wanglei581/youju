@@ -144,6 +144,13 @@ _MIXED_RE = re.compile(
 # 下面按"省直单位""省属企业"分组也还是个人，只有日期行、附件头和带单位字样的名单标题才换回来；
 # "一、先进个人"这种小节的个人，带单位字样的分组头（"二、先进集体"）就换回来（agy 审阅 12/09）
 _WHOLE_RE = re.compile(r"名单|名录|目录|清单|一览表|库")
+# 句号导语里点名的个人名单（"现将2026年示例省先进个人名单予以公示。"）：个人这类词后面直接是"名单"
+# （中间只许"拟认定""公示"这类词）才算，"任何个人如有异议……""经个人申报、专家评审，现将拟认定名单
+# 公示。""科技工作者之家名单"不算
+_PERSONAL_INTRO_RE = re.compile(
+    r"(?:个人|人员|人选|人才|专家|工作者|名师|教师|学生|劳模|劳动模范|工匠|带头人|特派员|导师|评委)"
+    r"(?:拟?(?:认定|入选|推荐|公布|命名|表彰|聘任|录用|评定)|公示|表彰|评选|获奖)?(?:名单|名录)"
+)
 # 名单类标题：无"附件"头或"名单如下："写法用它开启名单区。
 _LIST_RE = re.compile(r"(?:名单|名录|目录|清单|一览表)(?:[(（][^()（）]*[)）]|如下)?[：:]?$")
 # 末尾计数括号如"（12家）"：既识别分组标题，也拦下带数量的标题防当机构名。
@@ -250,6 +257,8 @@ def text_list_entries(
         head = bool(_CLOSE_HEAD_RE.search(line) or _BLOCK_HEAD_RE.match(body))
         if head or _CLOSE_RE.search(body):  # 句末标点或公示/联系/导航/页尾收尾行：退出名单区
             in_list, region, closed = False, None, closed or head
+            if _PERSONAL_INTRO_RE.search(line) and not _MIXED_RE.search(line):
+                personal = whole = True  # 句号导语点名整份个人名单（agy 审阅 12/09）
         elif org is None and _PERSONAL_RE.search(line) and not _MIXED_RE.search(line):
             personal, region = True, None  # 个人/人才分段或姓名、获奖人这类列：抑制提取
             whole = whole or (num is None and bool(_WHOLE_RE.search(line)))
