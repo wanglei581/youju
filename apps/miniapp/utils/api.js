@@ -85,15 +85,20 @@ function ensureSession() {
 // 登录失败也照样发（不要身份的接口照常能用，要身份的会回 401，页面按原来的说法提示）。
 // 返回 { abort }：调用方已经按超时报错时调它。还没发出的就不再发（登录慢、回 401 后重新登录再发的那次都算），
 // 已经发出的不再等。不然用户看到"网络不太好"以为没提交，后台却把写操作补发出去，再点一次就提交了两次。
-// 切到后台时定时器会停，回到前台时登录可能先回来、超时的定时器后到：所以发之前再按钟点核对期限，过了就不发
-// （调用方的定时器随后照常报超时；同 afterWake、withRetry），发出去的这次也只等到期限为止
+// 切到后台时定时器会停，回到前台时登录可能先回来、超时的定时器后到：所以发之前（含回 401 后重发之前）再按钟点
+// 核对期限，过了就不发、马上按超时报，不等调用方的定时器（同 afterWake、withRetry）；发出去的这次也只等到期限为止
 function httpsRequest(options) {
   let stopped = false;
   let task = null;
   const deadline = Date.now() + (options.timeout || TIMEOUT);
+  const expired = () => {
+    stopped = true;
+    options.fail({ errMsg: 'request:fail timeout' });
+  };
   const send = (retried) => ensureSession().then((saved) => saved, () => null).then((saved) => {
+    if (stopped) return;
     const left = deadline - Date.now();
-    if (stopped || left <= 0) return;
+    if (left <= 0) { expired(); return; }
     const header = Object.assign({}, options.header, saved ? { Authorization: `Bearer ${saved.token}` } : {});
     const request = {
       url: config.apiBaseUrl + options.url,
@@ -105,7 +110,10 @@ function httpsRequest(options) {
         if (res && res.statusCode === 401 && !retried) {
           // 没带凭证（登录没成功）发出去回的 401，不清本地存的：那可能是别的请求刚登录好存下的新凭证
           if (saved && saved.token) forgetSession(saved.token);
-          if (!stopped) send(true);
+          if (stopped) return;
+          // 已经过了期限：不再重新登录、重发，马上按超时报
+          if (Date.now() >= deadline) { expired(); return; }
+          send(true);
           return;
         }
         options.success(res);
