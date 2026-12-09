@@ -644,6 +644,68 @@ def _cmd_deadline_verify_apply(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_deadline_verify_auto(args: argparse.Namespace) -> int:
+    from youju.deadline_verify import auto_switch
+
+    if args.apply:
+        # D-135：开关只认 0 和 1（round.sh 先按同一个规则判断，值是 1 才调用这一步）
+        switch = auto_switch(get_settings().deadline_auto_verify)
+        if switch is None:
+            print(
+                "截止日期自动核对的开关 YOUJU_DEADLINE_AUTO_VERIFY 只认 0 或 1，"
+                "现在的值按关处理，跳过"
+            )
+            return 0
+        if not switch:
+            print("截止日期自动核对的开关没开（YOUJU_DEADLINE_AUTO_VERIFY），跳过")
+            return 0
+        from youju.ai import get_chat_client
+
+        if get_chat_client() is None:
+            print("没有配置 AI 密钥（YOUJU_AI_API_KEY），跳过截止日期自动核对")
+            return 0
+    if args.apply and not getattr(args, "in_round", False):
+        # 手工跑：先拿每轮任务的锁（不等），每轮任务正在跑或在等锁就跳过。这样自动核对写库时，
+        # 抽截止、AI 检查、补详情都不会同时在改候选、AI 结果和正文
+        # （round.sh 里跑时它已经拿着这把锁）
+        from youju.ai.pipeline import round_slot, round_wanted
+
+        with round_slot() as free:
+            if not free:
+                print("每轮抓取和处理正在跑或在等锁，跳过截止日期自动核对（不和每轮任务同时写）")
+                return 0
+            # 拿着锁的时候 round.sh 来了（留了等锁标记）：做完手上这一条就停，让每轮任务先跑
+            return _run_deadline_verify_auto(args, stop=round_wanted)
+    return _run_deadline_verify_auto(args)
+
+
+def _run_deadline_verify_auto(args: argparse.Namespace, stop=None) -> int:
+    from collections import Counter
+
+    from youju.api.v1 import now
+    from youju.deadline_verify import auto_verify
+
+    current = now()
+    counts = Counter()
+    with session_factory()() as session:
+        # 每条判断时重新取当前时间（clock）：跑的过程中跨过截止时刻的不放
+        for item in auto_verify(
+            session, current.date(), current, write=args.apply, clock=now, stop=stop
+        ):
+            counts[item["result"]] += 1
+            print(json.dumps(item, ensure_ascii=False))
+    if stop is not None and stop():
+        print("每轮抓取和处理要开始了，自动核对先停下，没做到的下一轮再核")
+    passed = counts.pop("通过", 0)
+    failed = "、".join(f"{reason} {n}" for reason, n in counts.most_common())
+    print(
+        ("截止日期自动核对" if args.apply else "截止日期自动核对（演练，没写库）")
+        + f"：候选 {passed + sum(counts.values())} 条，通过 {passed} 条"
+        + (f"；没通过：{failed}" if failed else "")
+    )
+    return 0
+
+
 def _cmd_deadline_verify_sample(args: argparse.Namespace) -> int:
     from youju.deadline_verify import sample
 
@@ -694,6 +756,12 @@ def _cmd_deadline_verify_stats(args: argparse.Namespace) -> int:
                 f"{label}：确认 {counts['confirmed']}，修正 {counts['corrected']}，"
                 f"看不准 {counts['unclear']}，准确率 {accuracy}"
             )
+    if not args.json:
+        counts = result["auto"]
+        print(
+            f"AI 自动通过（D-135）：现存 {counts['approved']}，其中 Codex 抽查一致 "
+            f"{counts['spotchecked']}；被退回（Codex 抽查或管理台）{counts['reopened']}"
+        )
     return 0
 
 
@@ -959,7 +1027,13 @@ def _cmd_audit_deadlines(args: argparse.Namespace) -> int:
 def _cmd_daily_report(args: argparse.Namespace) -> int:
     from youju.ai import get_chat_client
     from youju.alerts import send_alert
-    from youju.digest import build_digest, digest_text, pick_for_review, readability_text
+    from youju.digest import (
+        build_digest,
+        digest_text,
+        pick_for_review,
+        readability_text,
+        reopened_messages,
+    )
 
     client = get_chat_client()
     usage_ok = False
@@ -982,9 +1056,13 @@ def _cmd_daily_report(args: argparse.Namespace) -> int:
     # 能读情况（D-097 ④）放不进同一条（群机器人一条有字节上限），紧接着另发一条；统计出错时不发
     # （主日报里已写"取不到"）
     extra = readability_text(digest)
+    # 质检退回待人看的完整编号（D-135）：正文里列不下时另发一条或几条
+    reopened = reopened_messages(digest)
     print(text)
     if extra:
         print(extra)
+    for message in reopened:
+        print(message)
     if args.dry_run:
         return 0 if usage_ok else 1
     sent = send_alert(text)
@@ -992,6 +1070,9 @@ def _cmd_daily_report(args: argparse.Namespace) -> int:
         print("未配置告警，日报未发送")
     elif sent is True and extra:
         sent = send_alert(extra)
+    for message in reopened:
+        if sent is True:
+            sent = send_alert(message)
     return 0 if usage_ok and sent is True else 1
 
 
@@ -1569,6 +1650,11 @@ def _cmd_parse_lists(args: argparse.Namespace) -> int:
         print(
             f"规则找不到名称列、请 AI 认列的表格 {report.ai_tables_tried} 张，"
             f"AI 认出并抽到机构名称的 {report.ai_tables_found} 张"
+        )
+    if report.rereads or report.rereads_pending:
+        print(
+            f"按现在的规则重读以前没读出的名单来源 {report.rereads} 个，"
+            f"留到下一轮 {report.rereads_pending} 个"
         )
     print("各类别条目数：" + ("，".join(f"{k} {v}" for k, v in report.categories.items()) or "无"))
     print("失败原因分布：" + ("，".join(f"{k} {v}" for k, v in report.failures.items()) or "无"))
@@ -2390,6 +2476,22 @@ def _cmd_sync_setup(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_sync_server_setup(args: argparse.Namespace) -> int:
+    """（服务器）建好收同步要用的进度表、把服务器自己会新建行的表的编号下限抬好。
+    共用服务器上 worker 的库账号没有建表、改表权限：youju-shared.sh up 用建表迁移的账号
+    先跑这一步。没配同步密钥的什么都不做。"""
+    from youju.sync import server
+
+    settings = get_settings()
+    secret = settings.sync_secret.get_secret_value().strip() if settings.sync_secret else ""
+    if not secret:
+        print("这台不收本机的同步（没设 YOUJU_SYNC_SECRET），跳过")
+        return 0
+    server.ensure_state(server.get_engine())
+    print("收同步的进度表已建好、编号下限已抬好")
+    return 0
+
+
 def _cmd_sync_push(args: argparse.Namespace) -> int:
     from youju.sync import local
 
@@ -2819,7 +2921,10 @@ def _cmd_offsite_pull(args: argparse.Namespace) -> int:
 
 def _cmd_uptime_check(args: argparse.Namespace) -> int:
     """从服务器外面（2.0 的本机）每 5 分钟看一次服务器的 /health：连续 2 次不通就提醒到群里，
-    恢复了再说一声；状态记在 --state 文件里（同一次故障只提醒一次）。"""
+    恢复了再说一声；状态记在 --state 文件里（同一次故障只提醒一次）。提醒真发出去了才记成
+    "已提醒"：发送失败或没配告警，下一次照样发；恢复的消息没发出去也一样，下次检查通过时再发。
+    发送失败不一定没送到（比如机器人收到了、回包超时）：那样会多发一次"不通"，或者下一次就恢复了时
+    群里收不到"恢复了"——宁可多发一次，不能整次故障都没人知道。退出码只看服务器通不通。"""
     import json as _json
 
     import httpx
@@ -2840,20 +2945,29 @@ def _cmd_uptime_check(args: argparse.Namespace) -> int:
         if not healthy:
             break
     try:
-        state = _json.loads(args.state.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        noted = _json.loads(args.state.read_text(encoding="utf-8"))
+        # 文件被改坏了（不是字典、次数不是数）也当作没有记录：不然一不通就崩，整次故障都不提醒
+        fails = max(0, int(noted.get("fails", 0)))
+        state = {"fails": fails, "alerted": noted.get("alerted") is True}
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError):
         state = {"fails": 0, "alerted": False}
+    sent = True  # 这次要发的提醒发出去了没有（不用发时算发了）
     if healthy:
-        if state.get("alerted"):
-            send_alert(f"服务器恢复了：{url} 健康检查通过")
-        state = {"fails": 0, "alerted": False}
+        if state["alerted"]:
+            sent = send_alert(f"服务器恢复了：{url} 健康检查通过")
+        # 恢复的消息没发出去：群里最后看到的还是"不通"，留着"已提醒"，下次检查通过时再发
+        state = {"fails": 0, "alerted": state["alerted"] and sent is not True}
     else:
-        state["fails"] = int(state.get("fails", 0)) + 1
-        if state["fails"] >= 2 and not state.get("alerted"):
-            send_alert(f"服务器连续 {state['fails']} 次健康检查不通（{reason}）：{url}")
-            state["alerted"] = True
+        state["fails"] += 1
+        if state["fails"] >= 2 and not state["alerted"]:
+            sent = send_alert(f"服务器连续 {state['fails']} 次健康检查不通（{reason}）：{url}")
+            state["alerted"] = sent is True
     args.state.write_text(_json.dumps(state), encoding="utf-8")
     print(f"{url}：{'正常' if healthy else '不通（' + reason + '）'}")
+    if sent is False:
+        print("提醒没发出去，下次再发")
+    elif sent is None:
+        print("没配置告警，提醒没发（配好以后照常提醒）")
     return 0 if healthy else 1
 
 
@@ -3042,6 +3156,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--apply", action="store_true")
     p.set_defaults(func=_cmd_deadline_verify_apply)
 
+    p = sub.add_parser("deadline-verify-auto", help="自动核对规则和 AI 一致的截止")
+    p.add_argument("--apply", action="store_true")
+    p.add_argument(
+        "--in-round",
+        action="store_true",
+        help="只由 round.sh 传：这一轮已经拿着每轮任务的锁；手工跑不要传（会先拿锁，拿不到就跳过）",
+    )
+    p.set_defaults(func=_cmd_deadline_verify_auto)
     p = sub.add_parser("deadline-verify-sample", help="生成独立抽查清单")
     p.add_argument("--days", type=int, default=7)
     p.add_argument("--rate", type=float, default=0.05)
@@ -3158,7 +3280,8 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser(
         "public-snapshot",
         help="公开内容快照：只导出通知、正文、附件文字、名单等公开内容（不含用户数据、密钥、日志），"
-        "上传到对象存储 public-snapshots/，保留 7 天；给本机测试用",
+        "给本机测试用。自建以后在电脑上用 --output 导出成文件；不带 --output 是云托管时的做法"
+        "（上传到对象存储 public-snapshots/，保留 7 天）",
     )
     p.add_argument("--output", type=Path, help="只导出到本机这个文件，不上传")
     p.set_defaults(func=_cmd_public_snapshot)
@@ -3222,7 +3345,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--apply", action="store_true", help="写入；不加只试跑")
     p.set_defaults(func=_cmd_source_list_api)
 
-    p = sub.add_parser("parse-lists", help="补详情并解析政府名单表格和附件（单次最多200个附件）")
+    p = sub.add_parser(
+        "parse-lists",
+        help="补详情并解析政府名单表格和附件（单次最多200个附件，另按现在的规则最多重读100个）",
+    )
     p.add_argument(
         "--since",
         type=date.fromisoformat,
@@ -3456,6 +3582,11 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("sync-setup", help="（本机）建同步变更表和触发器，可以重复执行")
     p.set_defaults(func=_cmd_sync_setup)
+    p = sub.add_parser(
+        "sync-server-setup",
+        help="（服务器）建好收同步的进度表、抬好编号下限（要建表权限；up 用迁移的账号跑，可重复）",
+    )
+    p.set_defaults(func=_cmd_sync_server_setup)
     p = sub.add_parser("sync-push", help="（本机）把公开数据的变更推到服务器")
     p.add_argument("--full", action="store_true", help="整表全推一遍，再删掉服务器上多出来的行")
     p.add_argument("--no-prune", action="store_true", help="全推时不删服务器上多出来的行")

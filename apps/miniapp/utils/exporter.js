@@ -105,7 +105,7 @@ function exportDocs(ids, options) {
       .then((buffer) => { check(); size = buffer.byteLength || 0; return save(buffer, format); })
       .then((filePath) => {
         if (!current()) { remove(filePath); check(); }
-        const recorded = exportsLog.add({
+        const record = {
           id: Date.now(),
           label: opts.label || `${ids.length} 份文件`,
           count: ids.length,
@@ -114,9 +114,14 @@ function exportDocs(ids, options) {
           at: new Date().toISOString(),
           path: filePath,
           ids,
-        }, opts.replaces);
-        // 记录存好了（旧记录也在同一次写入里替换掉了）才删旧文件；没存上就保留旧文件，旧记录仍能打开
-        if (recorded) clearOld(wx.getFileSystemManager(), filePath);
+        };
+        const recorded = exportsLog.add(record, opts.replaces);
+        // 记录存好了（旧记录也在同一次写入里替换掉了）才删旧文件；没存上就保留旧文件，旧记录仍能打开。
+        // opts.onSaved：告诉调用方新记录的编号（结果页再保存时替代它）
+        if (recorded) {
+          clearOld(wx.getFileSystemManager(), filePath);
+          if (typeof opts.onSaved === 'function') opts.onSaved(record.id);
+        }
         wx.hideLoading();
         return open(filePath, format);
       })
@@ -130,16 +135,36 @@ function exportDocs(ids, options) {
   });
 }
 
+// 导出记录名称最多 80 个字。按字符截，不把表情等拆成半个；别处截出来的半个也去掉
+const LABEL_MAX = 80;
+const HALF = /^[\uD800-\uDFFF]$/;
+function shortLabel(value) {
+  const chars = Array.from(String(value || '').trim()).filter((c) => !HALF.test(c));
+  return chars.length > LABEL_MAX ? `${chars.slice(0, LABEL_MAX - 1).join('')}…` : chars.join('');
+}
+
 // 目录结果先在小程序内查看；文件保存由结果页另行选择。
+// options.label：结果页保存时导出记录里的名称；options.replaces：从导出记录打开时那条记录的编号，结果页保存后
+// 新记录替代它，不再多出一条（12/08 走查：两项原来都没带到结果页，记录全叫"本次所选文件目录"，查看一次多一条）。
+// 这两项不放进网址（名称可能是客户名称，网址会跟着"收藏"存走），用页面间的事件通道交给结果页
+const RECORD_EVENT = 'exportRecord';
 function previewDocs(ids, options = {}) {
   if (!Array.isArray(ids) || !ids.length || ids.length > MAX) {
     wx.showToast({ title: `请选择 1 至 ${MAX} 份文件`, icon: 'none' }); return Promise.resolve(false);
   }
+  const label = shortLabel(options.label);
+  const replaces = Number.isSafeInteger(options.replaces) && options.replaces > 0 ? options.replaces : undefined;
   return new Promise((resolve) => wx.navigateTo({
     url: `/pages/results/index?ids=${encodeURIComponent(ids.map(String).join(','))}&current=${options.current ? '1' : '0'}`,
-    success: () => resolve(true), fail: () => { wx.showToast({ title: '结果页未打开，请重试', icon: 'none' }); resolve(false); },
+    success: (res) => {
+      // 交不过去（没有事件通道或出错）时结果页照旧用结果标题、不替代，不影响打开
+      try {
+        if ((label || replaces) && res && res.eventChannel && typeof res.eventChannel.emit === 'function') res.eventChannel.emit(RECORD_EVENT, { label, replaces });
+      } catch (e) { /* 同上 */ }
+      resolve(true);
+    },
+    fail: () => { wx.showToast({ title: '结果页未打开，请重试', icon: 'none' }); resolve(false); },
   }));
-
 }
 
-module.exports = { exportDocs, previewDocs, MAX, open, exists, removeFiles, save, clearOld, remove };
+module.exports = { exportDocs, previewDocs, MAX, RECORD_EVENT, open, exists, removeFiles, save, clearOld, remove };

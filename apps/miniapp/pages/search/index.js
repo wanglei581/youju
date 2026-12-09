@@ -20,6 +20,21 @@ const {
 // 网址参数解码：微信把路径里的参数原样（没解码）交给 onLoad（开发者工具实测，navigateTo 和从聊天卡片打开都是），
 // 这里解码一次；坏的编码（如被截断的 %E4）不报错，原样当作文字
 const decode = (value) => { try { return decodeURIComponent(value || ''); } catch (e) { return String(value || ''); } };
+// 关键词最多 50 个字，和服务端 /api/v1/search、保存关注的 q 上限一致（12/08 走查：粘贴整条长标题，服务端拒收，
+// 页面只说"输入内容不符合要求"）。输入框的 maxlength 用它；输入事件、网址带进来的（旧的转发、关注）也只取前 50 个字。
+// 按输入框的算法（表情算 2 个）截，也就不会超过服务端按字符数算的上限；不把表情拆成半个，别处截出来的半个去掉
+// （半个字 encodeURIComponent 会报错，搜索就发不出去）
+const Q_MAX = 50;
+const HALF = /^[\uD800-\uDFFF]$/;
+function clip(value) {
+  let out = '';
+  for (const c of Array.from(String(value || ''))) {
+    if (HALF.test(c)) continue;
+    if (out.length + c.length > Q_MAX) break;
+    out += c;
+  }
+  return out;
+}
 
 const KIND_TABS = [
   { key: 'all', label: '全部' },
@@ -91,6 +106,7 @@ Page({
     // 列表行用的当天日期：onShow 时填上；先给空串，第一次渲染时不给组件传 null
     today: '',
     q: '',
+    qMax: Q_MAX,
     cityRegion: [], cityError: '', cityCoverageNote: '', districtOptions: [],
     tabs: KIND_TABS,
     // 这个包里有没有使用帮助页：有才显示筛选里的"范围说明 ›"（utils/pages.js）
@@ -161,7 +177,7 @@ Page({
     }
     this.setData({ picked });
     this.setData({
-      q: decode(query.q),
+      q: clip(decode(query.q)),
       tab: ['申报通知', '名单', '政策'].includes(kind) ? kind : 'all',
     });
     if (String(query.ai) === '1') {
@@ -389,10 +405,14 @@ Page({
   },
 
   onInput(e) {
-    this.setData({ q: e.detail.value, loading: true });
+    const value = String(e.detail.value || '');
+    const q = clip(value);
+    this.setData({ q, loading: true });
     this.seq = (this.seq || 0) + 1; // 作废进行中的查询，防止旧结果回写
     clearTimeout(this.inputTimer);
     this.inputTimer = setTimeout(() => this.apply(true), 300);
+    // 超了才返回截短的（微信用返回的字替换输入框里的）；没超不返回，不打扰输入法
+    return q === value ? undefined : q;
   },
 
   clearQ() {
@@ -546,7 +566,7 @@ Page({
         confirmText: '关注',
         success: (res) => {
           if (!res.confirm) return;
-          const name = (res.content || '').trim().slice(0, 40) || this.followName();
+          const name = Array.from((res.content || '').trim()).slice(0, 40).join('') || this.followName();
           api.createFollow(name, conditions)
             .then((created) => {
               // 微信提醒还没开通时只告诉用户已关注，不问要不要订阅

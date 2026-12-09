@@ -178,7 +178,9 @@ def test_old_word_records_are_retried_once() -> None:
     assert _should_attempt(_record("https://a.gov.cn/f/名单.WPS", "unsupported", old, now))
     newer = "暂不支持旧版或专有格式（不是 Word 97 文档）"
     assert not _should_attempt(_record("https://a.gov.cn/f/名单.doc", "unsupported", newer, now))
-    assert not _should_attempt(_record("https://a.gov.cn/f/名单.et", "unsupported", old, now))
+    # 12/08 起 .et 也能读，同样补读一次（见 test_lists_reread）；还读不了的格式不补
+    assert _should_attempt(_record("https://a.gov.cn/f/名单.et", "unsupported", old, now))
+    assert not _should_attempt(_record("https://a.gov.cn/f/名单.ofd", "unsupported", old, now))
     assert not _should_attempt(
         _record("https://a.gov.cn/f/名单.doc", "unsupported", "文件超过20MB", now)
     )
