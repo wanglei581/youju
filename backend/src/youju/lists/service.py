@@ -24,6 +24,7 @@ from youju.lists.parser import (
     parse_html_tables,
 )
 from youju.lists.rules import ListClassification, classify_title, valid_org_name
+from youju.lists.text_list import parse_text_list
 from youju.models import (
     SOURCE_URL_MAX,
     Document,
@@ -61,6 +62,11 @@ LEGACY_REREAD_EXTENSIONS = WORD97_EXTENSIONS | {"et"}
 # 出错、被限流，_transient）按平常的抓取失败记，6 小时后再试
 LEGACY_NO_TABLE = "未识别到企业或机构名称表格"
 NO_TABLE = "没有识别到企业或机构名称表格"
+# 12/09 起没有附件的名单公示，网页上的表格一条也没读出时，再读正文里逐行列出的单位（文字名单，
+# 见 lists/text_list.py 和 _text_list）；两样都读不出记这句，和 NO_TABLE 分开。文字名单上线以前
+# 没附件的详情页按表格读不出记的 NO_TABLE 重读一次（_text_list_reread）：重读完是这句或读出了
+# 企业，不会再选中。旧原话 LEGACY_NO_TABLE 本来就重读一次（_rereadable），重读时一样会读文字名单
+NO_TABLE_OR_TEXT = "没有识别到企业或机构名称表格或逐行列出的单位"
 REREAD_LIMIT = 100
 PERMANENT = {"ok", "empty", "unsupported"}
 _PROTECTED = re.compile(r"验证码|人机验证|安全验证|访问过于频繁|异常访问")
@@ -189,6 +195,28 @@ def _rereadable(record: ListParse | None, extension: str | None = None) -> bool:
     )
 
 
+def _text_list(session: Session, doc: Document, extension: str, kind: str) -> bool:
+    """读不读正文里逐行列出的单位（文字名单）：来源是详情页本身（不是直接链到文件的）、这份文件的
+    详情里没有附件。有附件的名单在附件里，正文里逐行的单位多半是别的（主送、联系单位等）。"""
+    if kind != "detail" or extension != "html":
+        return False
+    detail = session.get(DocumentDetail, doc.id)
+    return detail is not None and not detail.attachments
+
+
+def _text_list_reread(
+    session: Session, doc: Document, record: ListParse | None, extension: str, kind: str
+) -> bool:
+    """文字名单上线以前按表格读不出、记了 NO_TABLE 的没附件的详情页：重读一次（见
+    NO_TABLE_OR_TEXT）。"""
+    return (
+        record is not None
+        and record.status == "empty"
+        and record.failure_reason == NO_TABLE
+        and _text_list(session, doc, extension, kind)
+    )
+
+
 def _cut_below_limit(record: ListParse) -> bool:
     """以前在更低的页数上限下被截断、还没重读过的 PDF（见 _PDF_TRUNCATED）。"""
     reason = record.failure_reason or ""
@@ -286,9 +314,11 @@ def _save(
     partial_reason: str | None = None,
     reread: bool = False,
     transient: bool = False,
+    empty_reason: str = NO_TABLE,
 ) -> None:
     """reread：按现在的规则重读一次（_rereadable）的结果。transient：临时的抓取失败
-    （_transient）。"""
+    （_transient）。empty_reason：读出来没有企业名时记的原因（读过文字名单的是
+    NO_TABLE_OR_TEXT）。"""
     if _url_too_long(url):
         return
     record = session.scalar(
@@ -336,7 +366,7 @@ def _save(
         if entries
         else "empty"
     )
-    record.failure_reason = failure or partial_reason or (NO_TABLE if not entries else None)
+    record.failure_reason = failure or partial_reason or (empty_reason if not entries else None)
     record.entry_count = len(entries or [])
     record.attempted_at = datetime.now(UTC)
     for entry in entries or []:
@@ -422,6 +452,10 @@ def _parse_source(
     # 以后才有的，先照常读，一条也没读出再按整段算
     text = response.text
     blocked = _blocked(text[:1000], text)
+    # 没附件的详情页（_text_list）：网页上的表格一条也没读出时再读文字名单；读不出记
+    # NO_TABLE_OR_TEXT。网址回的是 PDF 这类文件、没读文字名单的也这样记：记 NO_TABLE 的话
+    # _text_list_reread 每轮都会再选中它（agy 审阅 12/09）
+    text_list = _text_list(session, doc, extension, kind)
     entries: list[ParsedEntry] | None = None
     failure = partial_reason = None
     if blocked is None:
@@ -433,6 +467,8 @@ def _parse_source(
             )
             if actual_extension == "html":
                 entries = parse_html_tables(text, pick)
+                if not entries and text_list:
+                    entries = parse_text_list(text, response.final_url or url)
             else:
                 result = parse_attachment_result(response.content, actual_extension, pick)
                 entries, partial_reason = result.entries, result.failure_reason
@@ -482,6 +518,7 @@ def _parse_source(
         failure,
         partial_reason=partial_reason,
         reread=reread,
+        empty_reason=NO_TABLE_OR_TEXT if text_list else NO_TABLE,
     )
     return True
 
@@ -805,7 +842,9 @@ def parse_lists(
                         _ai_picker(ai_client, doc.title, ai_stats),
                         paused=paused,
                     )
-            elif _rereadable(record, "html"):
+            elif _rereadable(record, "html") or _text_list_reread(
+                session, doc, record, "html", "detail"
+            ):
                 rereads.append((doc, info, source_url, "html", "detail"))
             for attachment in detail.attachments:
                 record = session.scalar(
@@ -936,7 +975,10 @@ def _reread(
         record = session.scalar(
             select(ListParse).where(ListParse.document_id == doc.id, ListParse.source_url == url)
         )
-        if not _rereadable(record, extension):
+        if not (
+            _rereadable(record, extension)
+            or _text_list_reread(session, doc, record, extension, kind)
+        ):
             continue
         if _parse_source(
             session,
