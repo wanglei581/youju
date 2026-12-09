@@ -10,6 +10,7 @@ from youju.crawler.fetcher import FetchResult
 from youju.lists import service as list_service
 from youju.lists.parser import AttachmentParse, _org_name
 from youju.lists.service import (
+    LEGACY_NO_TABLE,
     NO_TABLE,
     NO_TABLE_OR_TEXT,
     PROTECTED,
@@ -91,6 +92,24 @@ def test_body_lines_mark_table_text_after_comments_and_line_breaks() -> None:
     lines = _body_lines(_page("名单如下：", table=table), PAGE_URL)
     assert "示例甲大学" not in lines
     assert "示例乙有限公司" not in lines
+
+
+def test_body_lines_read_one_column_tables_as_text() -> None:
+    """只有一列的表格不当数据表格：一格一个单位的名单、装着整篇短公示的排版表格都照正文读（agy 审阅
+    12/09）。"""
+    names = "<table><tr><td>示例甲有限公司</td></tr><tr><td>示例乙有限公司</td></tr></table>"
+    page = _page("经企业申报、专家评审，现将有关情况公示。", "拟认定名单如下：", table=names)
+    assert [entry.name for entry in parse_text_list(page, PAGE_URL)] == [
+        "示例甲有限公司",
+        "示例乙有限公司",
+    ]
+    layout = (
+        "<table><tr><td><p>现将拟认定名单公示如下：</p><p>1．示例丙有限公司</p>"
+        "<p>2．示例丁有限公司</p></td></tr></table>"
+    )
+    lines = _body_lines(_page(table=layout), PAGE_URL)
+    assert "1．示例丙有限公司" in lines
+    assert "2．示例丁有限公司" in lines
 
 
 def test_body_lines_mark_tables_with_long_cells() -> None:
@@ -297,6 +316,87 @@ _READ = [
         [("示例人员培训中心", "1", None), ("示例乙有限公司", "2", None)],
         id="单位名里带 人员 两个字照读",
     ),
+    pytest.param(
+        ["附件", "拟认定名单", "示例甲有限公司", "信息来源：", "示例省科技评估中心"],
+        [("示例甲有限公司", None, None)],
+        id="信息来源：下一行的单位不读",
+    ),
+    pytest.param(
+        ["附件", "拟认定名单", "示例甲有限公司", "发布机构：", "示例省科技评估中心"],
+        [("示例甲有限公司", None, None)],
+        id="发布机构：下一行的单位不读",
+    ),
+    pytest.param(
+        [
+            "附件",
+            "先进集体和先进个人名单",
+            "一、先进集体",
+            "1. 示例甲有限公司",
+            "2. 示例乙研究院",
+            "二、先进个人",
+            "1. 示例丙医院",
+        ],
+        [("示例甲有限公司", "1", None), ("示例乙研究院", "2", None)],
+        id="先进集体和先进个人名单，只读先进集体那一段",
+    ),
+    pytest.param(
+        ["附件", "示例省工匠培育基地名单", "1. 示例甲有限公司", "2. 示例乙学院"],
+        [("示例甲有限公司", "1", None), ("示例乙学院", "2", None)],
+        id="工匠培育基地名单是单位",
+    ),
+    pytest.param(
+        ["经企业申报、联系单位推荐，拟认定以下企业：", "1. 示例甲有限公司", "2. 示例乙有限公司"],
+        [("示例甲有限公司", "1", None), ("示例乙有限公司", "2", None)],
+        id="导语里提到联系单位照读",
+    ),
+    pytest.param(
+        [
+            "现将拟认定企业名单公示如下（公示期：5个工作日）：",
+            "1. 示例甲有限公司",
+            "2. 示例乙有限公司",
+        ],
+        [("示例甲有限公司", "1", None), ("示例乙有限公司", "2", None)],
+        id="导语括号里写着公示期照读",
+    ),
+    pytest.param(
+        [
+            "附件",
+            "一、示例市",
+            "1. 示例甲有限公司",
+            "2. 示例乙有限公司",
+            "二、示例县",
+            "1. 示例丙有限公司",
+        ],
+        [
+            ("示例甲有限公司", "1", None),
+            ("示例乙有限公司", "2", None),
+            ("示例丙有限公司", "1", None),
+        ],
+        id="中文序号的分组下面是带序号的单位",
+    ),
+    pytest.param(
+        ["拟认定名单", "示例甲有限公司", "示例乙有限公司", "示例省科技厅", "二O二六年十一月二日"],
+        [("示例甲有限公司", None, None), ("示例乙有限公司", None, None)],
+        id="中文日期写成二O二六年，上面的落款不读",
+    ),
+    pytest.param(
+        ["附件", "拟认定名单", "1. 示例甲有限公司", "（三）联系方式", "示例省科技评估中心"],
+        [("示例甲有限公司", "1", None)],
+        id="带序号的 联系方式 下面的单位不读",
+    ),
+    pytest.param(
+        [
+            "2026年示例省先进个人名单",
+            "1. 张某某",
+            "示例省人力资源和社会保障厅",
+            "2026年11月2日",
+            "拟认定名单",
+            "1. 示例乙有限公司",
+            "2. 示例丙有限公司",
+        ],
+        [("示例乙有限公司", "1", None), ("示例丙有限公司", "2", None)],
+        id="日期行以后个人那一段结束",
+    ),
 ]
 
 _NOT_READ = [
@@ -445,6 +545,78 @@ _NOT_READ = [
     pytest.param(
         ["附件", "获奖名单", "序号", "单位", "获奖人", "1", "示例甲大学", "张三"],
         id="获奖人一列",
+    ),
+    pytest.param(
+        [
+            "附件",
+            "获奖名单",
+            "序号",
+            "单位、姓名",
+            "1",
+            "示例甲大学",
+            "张三",
+            "2",
+            "示例乙医院",
+            "李四",
+        ],
+        id="表头 单位、姓名",
+    ),
+    pytest.param(
+        ["附件", "企业和事业单位高层次人才名单", "1. 示例甲有限公司", "2. 示例乙研究院"],
+        id="企业和事业单位高层次人才名单",
+    ),
+    pytest.param(
+        ["一、先进个人", "拟表彰名单：", "1. 示例甲医院", "2. 示例乙大学"],
+        id="先进个人下面的 拟表彰名单：",
+    ),
+    pytest.param(
+        [
+            "2026年示例省先进个人名单",
+            "经评审，现将名单公示如下。",
+            "1. 示例甲医院",
+            "2. 示例乙大学",
+        ],
+        id="先进个人名单后面隔一句话",
+    ),
+    pytest.param(
+        ["2026年示例省先进个人名单", "", "1. 示例甲医院", "2. 示例乙大学"],
+        id="先进个人名单后面隔一个表格",
+    ),
+    pytest.param(
+        ["附件", "2026年示例省高层次人才拟入选名单", "1. 示例甲大学", "2. 示例乙医院"],
+        id="人才拟入选名单",
+    ),
+    pytest.param(
+        ["附件", "科技评审专家公示名单", "1. 示例甲医院", "2. 示例乙大学"],
+        id="专家公示名单",
+    ),
+    pytest.param(
+        ["附件", "教学名师名单", "1. 示例甲学校", "2. 示例乙学校"],
+        id="教学名师名单",
+    ),
+    pytest.param(
+        [
+            "如对公示有异议，请向以下受理单位反映：",
+            "1. 示例市人才服务中心",
+            "2. 示例市科技评估中心",
+        ],
+        id="句子末尾的 受理单位反映：",
+    ),
+    pytest.param(
+        ["现予公示。受理单位：", "1. 示例市人才服务中心", "2. 示例市科技评估中心"],
+        id="句号后面的 受理单位：",
+    ),
+    pytest.param(
+        ["一、联系单位：", "1. 示例市人才服务中心", "2. 示例市科技评估中心"],
+        id="带序号的 联系单位：",
+    ),
+    pytest.param(
+        ["一、异议反映途径", "1. 受理部门", "示例市科技评估中心", "2. 联系电话", "XXXX-XXXXXX"],
+        id="异议反映途径下面的受理部门",
+    ),
+    pytest.param(
+        ["一、异议反映途径", "1. 反映方式", "示例市科技评估中心"],
+        id="中文序号的分组下面带序号的不是单位",
     ),
 ]
 
@@ -719,3 +891,28 @@ def test_old_no_table_reread_verification_page_is_not_repeated(session) -> None:
     fake.calls.clear()
     parse_lists(session, fetcher=fake)
     assert fake.calls == []
+
+
+def test_legacy_no_table_detail_page_reread_reads_text_list(session) -> None:
+    """记旧原话（LEGACY_NO_TABLE）、没附件的详情页：照原来重读一次，这次也读文字名单。"""
+    document = _notice(session, record=("empty", LEGACY_NO_TABLE))
+    fake = FakeFetcher({PAGE_URL: _ok(TEXT_PAGE)})
+
+    report = parse_lists(session, fetcher=fake)
+    assert fake.calls == [PAGE_URL]
+    assert report.rereads == 1
+    record = _detail_record(session, document)
+    assert (record.status, record.entry_count) == ("ok", 3)
+
+
+def test_legacy_no_table_reread_with_nothing_found_is_not_repeated(session) -> None:
+    """记旧原话、重读也什么都没读出：记 NO_TABLE_OR_TEXT，下一轮不再重读。"""
+    document = _notice(session, record=("empty", LEGACY_NO_TABLE))
+    fake = FakeFetcher({PAGE_URL: _ok(PLAIN_PAGE)})
+
+    parse_lists(session, fetcher=fake)
+    assert _detail_record(session, document).failure_reason == NO_TABLE_OR_TEXT
+    fake.calls.clear()
+    report = parse_lists(session, fetcher=fake)
+    assert fake.calls == []
+    assert report.rereads == 0

@@ -68,17 +68,16 @@ def _body_lines(page: str, url: str) -> list[str]:
 
 
 def _data_table(table: lxml_html.HtmlElement) -> bool:
-    """要当断开的数据表格：每格都不超过 _MAX_TABLE_CELL 字，或者至少两行各有两格以上有字（个人名单
-    里写着长段事迹的也是数据表格）。只装整篇文章的排版表格（一列，格里是整篇正文）不算。"""
+    """要当断开的数据表格：至少两行各有两格以上有字（个人名单里写着长段事迹的也算），或者有一行两格
+    以上有字、每格都不超过 _MAX_TABLE_CELL 字。只有一列的表格不算：排版表格（格里是整篇正文，短公示
+    也可能不到 _MAX_TABLE_CELL 字）、一格一个单位的名单照正文读（agy 审阅 12/09）。"""
     rows = [
         [cell.text_content().strip() for cell in tr.xpath("./td|./th")]
         for tr in table.xpath(".//tr")
     ]
     cells = [cell for row in rows for cell in row]
-    if not cells:
-        return False
     wide = sum(1 for row in rows if sum(map(bool, row)) >= 2)
-    return max(map(len, cells)) <= _MAX_TABLE_CELL or wide >= 2
+    return wide >= 2 or (wide == 1 and max(map(len, cells)) <= _MAX_TABLE_CELL)
 
 
 def _marked(text: str | None) -> str | None:
@@ -86,30 +85,43 @@ def _marked(text: str | None) -> str | None:
 
 
 _PAREN_TRANS = str.maketrans({"（": "(", "）": ")"})
-# 成文日期行（"2026年11月2日""2026-11-02""二〇二六年十一月二日"）：结束名单块，并配合落款后缀
-# 拦截日期上方的发文机关。
+# 成文日期行（"2026年11月2日""2026-11-02""二〇二六年十一月二日""二O二六年……"）：结束名单块，并配合
+# 落款后缀拦截日期上方的发文机关。
 _DATE_RE = re.compile(
     r"^(?:\d{4}\s*[年./-]\s*\d{1,2}\s*[月./-]\s*\d{1,2}\s*日?"
-    r"|[〇○零一二三四五六七八九]{4}年[一二三四五六七八九十]{1,3}月[一二三四五六七八九十]{1,3}日)$"
+    r"|[〇○零OＯ0一二三四五六七八九]{4}年"
+    r"[一二三四五六七八九十]{1,3}月[一二三四五六七八九十]{1,3}日)$"
 )
 # 附件行：冒号后带文字是正文附件索引（跳过后续编号），否则开启附件名单区。
 _ATTACH_RE = re.compile(r"^附件\s*[\d一二三四五六七八九十]*\s*(?:[：:]\s*(\S.*)|[：:]?)$")
-# 句末标点与公示/联系/导航/页尾前缀：退出名单区，防正文、联系单位、导航链接、页尾的主办单位误读。
-# 以前缀开头、冒号结尾的（"受理单位：""抄送：""主办单位："）：下面几行是这些单位，到新的附件、名单
-# 标题以前都不读（closed，agy 审阅 12/09）
-_CLOSE_RE = re.compile(
-    r"[。！？]|^[(（]?(?:公示期|公示时间|如有异议|特此(?:公示|公告|通知)|抄送|主送|邮编|电子邮箱|"
-    r"联系(?:方式|人|电话|地址|邮箱|单位)|受理单位|异议受理|监督电话|咨询电话|网站导航|友情链接|"
-    r"发布单位|主办单位|承办单位|来源)"
+# 句末标点与公示/联系/导航/页尾这类收尾词：退出名单区，防正文、联系单位、导航链接、页尾的主办单位
+# 误读。收尾词在行首（去掉序号以后，"（一）联系方式""1. 受理部门"也算）才算，免得句子里提一句就挡掉
+_CLOSE_WORDS = (
+    r"公示期|公示时间|如有异议|特此(?:公示|公告|通知)|抄送|主送|邮编|电子邮箱|"
+    r"联系(?:方式|人|电话|地址|邮箱|单位|部门)|受理(?:单位|部门)|异议受理|监督(?:电话|单位)|"
+    r"咨询电话|举报单位|网站导航|友情链接|发布(?:单位|机构)|发文机关|主办单位|承办单位|技术支持|"
+    r"(?:信息|文章)?来源"
 )
+_CLOSE_RE = re.compile(rf"[。！？]|^[(（]?(?:{_CLOSE_WORDS})")
+# 冒号结尾、收尾词就在冒号前面几个字（"受理单位：""请向以下受理单位反映：""一、联系单位："）：下面
+# 几行是这些单位，到新的附件、名单标题以前都不读（closed，agy 审阅 12/09）。收尾词和冒号之间有逗号、
+# 括号、冒号的不算（"经联系单位推荐，拟认定以下企业：""（公示期：5个工作日）："）
+_CLOSE_HEAD_RE = re.compile(rf"(?:{_CLOSE_WORDS})[^，,。；;：:()（）]{{0,10}}[：:]$")
 # 个人/人才标题与姓名、获奖人这类列：进入个人区抑制提取，防把人员所在单位当机构名单。这一行本身是
-# 单位名（"示例人员培训中心"）、或"先进集体和个人"这种合在一起的标题（_MIXED_RE）不算
+# 单位名（"示例人员培训中心"）、或"先进集体和个人"这种合在一起的标题（_MIXED_RE）不算。名师、工匠
+# 这类称号只在标题末尾才算（"名师工作室名单""工匠培育基地名单"是单位）
 _PERSONAL_RE = re.compile(
     r"个人|人员|人选|候选人|获奖者|获奖人|申报人|完成人|主持人|作者|选手|同志|姓名|性别|职称|职务"
-    r"|人才(?:名单|拟认定|入选)|专家(?:名单|人选|库)"
+    r"|(?:人才|专家)(?:拟?(?:认定|入选|推荐|公布|命名|表彰|资助|聘任|录用)|公示|表彰|评选|获奖)?"
+    r"(?:名单|名录|人选|对象|库)|人才拟?(?:认定|入选)"
+    r"|(?:劳动模范|劳模|名师|工匠|带头人|特派员)(?:拟?(?:认定|入选|推荐|公布|命名|表彰))?"
+    r"(?:名单|名录|人选|对象)?[：:]?$"
 )
+# 单位和个人并列的标题（"先进集体和先进个人""优秀企业、优秀工作者"）：不算个人标题（agy 审阅
+# 12/09：只看"单位、""企业和"会把"单位、姓名""企业和事业单位高层次人才名单"放过去）
 _MIXED_RE = re.compile(
-    r"(?:集体|单位|企业|组织|机构)[和及与、]|[和及与、](?:先进)?(?:集体|单位|企业|组织|机构)"
+    r"(?:集体|单位|企业|组织|机构)[和及与、](?:先进|优秀)?(?:个人|工作者)"
+    r"|(?:个人|工作者)[和及与、](?:先进|优秀)?(?:集体|单位|企业|组织|机构)"
 )
 # 名单类标题：无"附件"头或"名单如下："写法用它开启名单区。
 _LIST_RE = re.compile(r"(?:名单|名录|目录|清单|一览表)(?:[(（][^()（）]*[)）]|如下)?[：:]?$")
@@ -165,6 +177,18 @@ def _clean_org(text: str, is_org: Callable[[str], bool]) -> tuple[str, str | Non
     return None
 
 
+def _closing(line: str) -> bool:
+    """收尾行：有句末标点，或去掉序号以后以收尾词开头（_CLOSE_RE）。"""
+    num = _ARABIC_RE.match(line) or _CN_RE.match(line)
+    return bool(_CLOSE_RE.search(num[2] if num else line))
+
+
+def _numbered_org(line: str | None, is_org: Callable[[str], bool]) -> bool:
+    """带阿拉伯序号、去掉序号是单位名的行。"""
+    num = _ARABIC_RE.match(line) if line else None
+    return bool(num and _clean_org(num[2], is_org))
+
+
 def text_list_entries(
     lines: list[str],
     is_org: Callable[[str], bool],
@@ -178,8 +202,12 @@ def text_list_entries(
     for i, line in enumerate(rows):
         prev, nxt = rows[i - 1] if i else "", rows[i + 1] if i + 1 < len(rows) else None
         item: tuple[str, str | None, str | None] | None = None
-        if not line or len(line) > _MAX_LINE or _DATE_RE.match(line):
-            # 空行（含表格断开）、很长的段落、日期行：结束名单块
+        if not line or len(line) > _MAX_LINE:
+            # 空行（含表格断开）、很长的段落：结束名单块。个人那一段不结束：下面带序号的单位照样
+            # 不读，到附件头、日期行或带单位字样的标题才换回来（agy 审阅 12/09）
+            in_list, in_attach_ref, region = False, False, None
+            continue
+        if _DATE_RE.match(line):  # 日期行：正文到头了
             in_list, in_attach_ref, personal, region = False, False, False, None
             continue
         if m := _ATTACH_RE.match(line):  # 附件索引跳过后续编号，附件头开启名单区
@@ -193,13 +221,14 @@ def text_list_entries(
         cn = None if arabic else _CN_RE.match(line)
         num = arabic or cn
         org = _clean_org(num[2] if num else line, is_org)  # 这一行（去掉序号）本身像单位名
-        if _CLOSE_RE.search(line):  # 句末标点或公示/联系/导航/页尾收尾行：退出名单区
-            in_list, personal, region = False, False, None
-            closed = closed or bool(_CLOSE_RE.match(line) and line.endswith(("：", ":")))
+        head = bool(_CLOSE_HEAD_RE.search(line))
+        if head or _closing(line):  # 句末标点或公示/联系/导航/页尾收尾行：退出名单区
+            in_list, region, closed = False, None, closed or head
         elif org is None and _PERSONAL_RE.search(line) and not _MIXED_RE.search(line):
             personal, region = True, None  # 个人/人才分段或姓名、获奖人这类列：抑制提取
         elif _LIST_RE.search(line) and not line.startswith("关于"):  # 名单标题开启名单区
-            in_list, personal, region, closed = True, False, None, False
+            in_list, region, closed = True, None, False
+            personal = personal and not any(w in line for w in _ORG_HINTS)
         elif line.endswith(("：", ":")) or _COUNT_PAREN_RE.search(line):
             # 地区/计数分组头开启名单区并继承地区，其他冒号小节仅清空地区。个人那一段里不带机构
             # 分段词的分组头（"示例市："）下面仍是个人
@@ -212,14 +241,18 @@ def text_list_entries(
         elif closed:  # 联系、抄送、页尾这些块里的行都不读
             pass
         elif arabic:  # 阿拉伯序号：名单区内或相邻序号行即尝试提取
-            adj = any(s and _ARABIC_RE.match(s) and not _CLOSE_RE.search(s) for s in (prev, nxt))
+            adj = any(s and _ARABIC_RE.match(s) and not _closing(s) for s in (prev, nxt))
             if not personal and (in_list or adj) and org:
                 item = (org[0], arabic[1], org[1] or region)
         elif cn:  # 中文序号：后接空行/编号作分组头，否则相邻机构才提取
             is_hdr = nxt == "" or bool(nxt and _ARABIC_RE.match(nxt))
             if is_hdr or org is None:
-                personal = personal and not any(w in cn[2] for w in _ORG_HINTS)
-                in_list, region = in_list or (is_hdr and not personal), None
+                hint = any(w in cn[2] for w in _ORG_HINTS)
+                personal = personal and not hint
+                # 分组头下面是带序号的单位、或分组头带单位字样才开始读（"一、异议反映途径"下面的
+                # "1. 受理部门"不算，agy 审阅 12/09）
+                opens = is_hdr and not personal and (hint or _numbered_org(nxt, is_org))
+                in_list, region = in_list or opens, None
             elif not personal and any(
                 s and (cm := _CN_RE.match(s)) and _clean_org(cm[2], is_org) for s in (prev, nxt)
             ):

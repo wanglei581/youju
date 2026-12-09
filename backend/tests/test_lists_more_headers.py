@@ -366,6 +366,19 @@ def test_more_second_pass_headers(rows, expected) -> None:
             [],
             id="作品名单 获奖作品 | 单位",
         ),
+        pytest.param(
+            [
+                ["序号", "单位", "岗位", "准考证号", "总成绩"],
+                ["1", "示例市第一医院", "临床医师", "A001", "88.5"],
+            ],
+            [],
+            id="招聘名单 单位 | 岗位 | 准考证号 | 总成绩",
+        ),
+        pytest.param(
+            [["序号", "先进工作者", "单位", "地区"], ["1", "张三", "示例甲医院", "示例市"]],
+            [],
+            id="个人名单 先进工作者 | 单位",
+        ),
     ],
 )
 def test_more_second_pass_headers_do_not_read(rows, expected) -> None:
